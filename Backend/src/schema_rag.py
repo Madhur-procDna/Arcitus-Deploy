@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -31,8 +32,30 @@ _INDEX_NAME = "schema_rag_index.json"
 _DEFAULT_TOP_K = 6
 _MAX_CHUNK_CHARS = 4500
 _MAX_RETRIEVAL_OUT = int(os.getenv("SDA_SCHEMA_RAG_MAX_CHARS", "28000"))
+_EMBED_QUERY_CACHE_MAX = int(os.getenv("SDA_SCHEMA_RAG_EMBED_CACHE_SIZE") or "512")
+_EMBED_QUERY_CACHE: "OrderedDict[str, List[float]]" = OrderedDict()
 
 
+def _embedding_vec_for_question(q: str) -> List[float] | None:
+    """Cache embedding vectors keyed by trimmed question prefix (avoid repeat Azure embed round-trips)."""
+    raw = q[:8000].strip().lower()
+    if not raw:
+        return None
+    key = raw[:4000]
+    hit = _EMBED_QUERY_CACHE.get(key)
+    if hit is not None:
+        _EMBED_QUERY_CACHE.move_to_end(key)
+        return hit
+    try:
+        vec = embed_texts([raw[:8000]])[0]
+    except Exception as e:
+        logger.warning("schema_rag: query embed failed (%s)", e)
+        return None
+    _EMBED_QUERY_CACHE[key] = vec
+    _EMBED_QUERY_CACHE.move_to_end(key)
+    while len(_EMBED_QUERY_CACHE) > _EMBED_QUERY_CACHE_MAX:
+        _EMBED_QUERY_CACHE.popitem(last=False)
+    return vec
 def _index_path() -> Path:
     return rag_data_dir() / _INDEX_NAME
 
@@ -309,10 +332,8 @@ def retrieval_context_for_nl_question(question: str) -> str:
     if not chunks:
         return ""
 
-    try:
-        qvec = embed_texts([q[:8000]])[0]
-    except Exception as e:
-        logger.warning("schema_rag: query embed failed (%s)", e)
+    qvec = _embedding_vec_for_question(q)
+    if not qvec:
         return ""
     qn = _l2_normalize(qvec)
 

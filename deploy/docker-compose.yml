@@ -1,0 +1,59 @@
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    # Copy secrets from Backend/src/.env on the EC2 host (never commit secrets).
+    env_file:
+      - ../Backend/src/.env
+    environment:
+      # Comma-separated public UI origins (add HTTPS domain / EC2 URL for browser-direct API use).
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://127.0.0.1,http://localhost}
+      # Align with Backend if you rely on workbook path defaults
+      # DATA_FILE_PATH: /src/data/workbook.xlsx
+    expose:
+      - "8000"
+    networks:
+      - arcetus
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # Server-side proxy: Next `/api/query` forwards here (Compose DNS name).
+      SDA_BACKEND_URL: http://backend:8000
+      SDA_BACKEND_API_KEY: ${SDA_BACKEND_API_KEY:-}
+      SDA_QUERY_PROXY_TIMEOUT_MS: ${SDA_QUERY_PROXY_TIMEOUT_MS:-600000}
+      SDA_AUTH_USERNAME: ${SDA_AUTH_USERNAME:-admin}
+      SDA_AUTH_PASSWORD: ${SDA_AUTH_PASSWORD:?Set SDA_AUTH_PASSWORD for production auth}
+      SDA_AUTH_SECRET: ${SDA_AUTH_SECRET:?Set a long random SDA_AUTH_SECRET}
+    expose:
+      - "3000"
+    depends_on:
+      - backend
+    networks:
+      - arcetus
+
+  nginx:
+    image: nginx:1.26-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      # - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # Uncomment for TLS (paths on EC2 host)
+      # - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - frontend
+    networks:
+      - arcetus
+
+networks:
+  arcetus:
+    driver: bridge

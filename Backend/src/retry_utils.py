@@ -3,7 +3,8 @@
 Provides a reusable exponential-backoff decorator used by:
   - Azure OpenAI HTTP calls  (transient 429 / 503 / URLError)
   - Postgres run_query()     (transient OperationalError / connection reset)
-  - Redis cache operations   (connection refused / timeout)
+
+A legacy ``redis_retry`` helper remains for compatibility; Redis is not used in the Arcutis stack.
 
 Usage
 -----

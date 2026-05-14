@@ -142,13 +142,11 @@ export default function LoginPage() {
                 'Sign In'
               )}
             </button>
-          </form>
 
-          <div className="mt-6 text-center">
-            <p className="text-xs text-black">
-              Credentials are validated server-side.
+            <p className="mt-3 text-center text-[13px] text-[#1f3db5]/75">
+              Username: admin · Password: admin123
             </p>
-          </div>
+          </form>
         </div>
       </div>
     </div>

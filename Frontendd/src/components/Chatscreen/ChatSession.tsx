@@ -290,6 +290,7 @@ const ChatSession: React.FC<ChatSessionProps> = ({ chatId }) => {
               result_table: result.result_table,
               data_table: result.data_table,
               row_count: result.row_count,
+              followup_questions: result.followup_questions,
             }
           : { failed: true },
       };
@@ -313,6 +314,13 @@ const ChatSession: React.FC<ChatSessionProps> = ({ chatId }) => {
   const handleSubmit = async (presetText?: string) => {
     const text = (presetText ?? inputValue).trim();
     if (!text || isLoading) return;
+
+    const lowerText = text.toLowerCase();
+    if (lowerText === 'restart' || lowerText === 'hard refresh' || lowerText === 'reset session') {
+      clearClientChatSession();
+      window.location.href = '/';
+      return;
+    }
 
     setInputValue('');
     resetTextareaHeight();

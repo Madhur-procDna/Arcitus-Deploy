@@ -4,10 +4,12 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from openai import AzureOpenAI
+from openai import AzureOpenAI, RateLimitError
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 from config import settings
 from data_loader import DatabaseState
@@ -23,6 +25,17 @@ from sql_validate import SQLValidationError, validate_read_only_sql
 from sql_validator import ValidationResult, validate_sql
 
 logger = logging.getLogger(__name__)
+
+
+def _sql_max_attempts() -> int:
+    """How many SQL generate+execute rounds to allow (2–3). Lower = faster, more failures on bad SQL."""
+    raw = (os.getenv("ARCUTIS_SQL_MAX_ATTEMPTS") or "3").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        return 3
+    return max(2, min(3, n))
+
 
 _SQL_BLOCK_RE = re.compile(r"<sql>\s*(.*?)\s*</sql>", flags=re.IGNORECASE | re.DOTALL)
 _DONE_RE = re.compile(r"</?done\s*/?>", flags=re.IGNORECASE)
@@ -48,6 +61,12 @@ ARCUTIS_SYSTEM_PROMPT = (
 - **NEVER reject** any question that mentions ZORYVE, Arcutis, HCP, TRx, NRx, market share, territory, region, or any pharma brand/product. Always attempt to answer with data.
 - If a user asks about something completely unrelated to pharma (e.g. weather, sports, movies, cooking), set answer_text to exactly: "That topic is outside my scope. I'm the Arcutis Data Assistant — I only answer questions about Arcutis, ZORYVE, HCP prescribing data, and pharmaceutical market analytics." Set data_table to null and show_chart to false.
 - If the user requests destructive SQL or data mutation (delete/drop/truncate/update/insert/alter) on tables or data, set answer_text to exactly: "I can't execute data modification operations -- I'm read-only by design. I can only run SELECT queries to retrieve and analyse data." Set data_table to null and show_chart to false.
+
+## ANALYTICAL UNDERSTANDING & INTENT
+
+- **Understand the Grain**: If the user asks to "compare regions," "show market composition," or "identify differences," they are asking for **aggregate, high-level insights**, NOT a list of individual HCPs. Prioritize `GROUP BY region` or `GROUP BY area` in these cases.
+- **Identify Strategic Gaps**: For "compare" questions, your summary must explicitly name the **strategic difference** (e.g., "The Midwest is over-indexed on Elevance compared to the more diversified South").
+- **Interpret, Don't Just State**: Do not just repeat the numbers. Tell the user what the numbers *mean* in the context of their question (e.g., "This indicates a stronger regional contracting position in the Midwest").
 
 ## DATA INTEGRITY -- NO HALLUCINATION
 
@@ -583,33 +602,71 @@ def _fallback_answer(question: str, sql: str, rows: list[dict]) -> str:
 
     lines: list[str] = []
     lines.append("### Summary\n")
-    lines.append(
-        f"Based on the data, **{total} record{'s' if total != 1 else ''}** "
-        f"matched your query.\n"
-    )
-    lines.append("### Key Insights\n")
-
-    # Bullet one line per row (up to 10), formatted sensibly
-    for i, row in enumerate(rows[:10]):
-        parts: list[str] = []
-        if label_col and row.get(label_col) is not None:
-            parts.append(f"**{row[label_col]}**")
-        for mc in metric_cols[:3]:
-            val = row.get(mc)
-            if val is None:
-                continue
-            if isinstance(val, float):
-                formatted = f"{val:,.1f}" if val >= 1 else f"{val:.2%}"
+    if total == 0:
+        lines.append("No data matches the current filter. This could be due to restrictive geographic or specialty parameters. Try broadening your search for a more complete market view.\n")
+    else:
+        # Check if it's a scalar/aggregate result (e.g. SELECT COUNT(*))
+        is_aggregate = total == 1 and not label_col
+        
+        if is_aggregate:
+            val = rows[0].get(metric_cols[0], 0) if metric_cols else 0
+            name = metric_cols[0].replace('_', ' ').title() if metric_cols else "Total"
+            summary_text = f"There are currently **{val:,}** {name} matching your criteria."
+        else:
+            top_hcp = rows[0].get(label_col) if label_col else None
+            top_val = rows[0].get(metric_cols[0], 0) if metric_cols else 0
+            
+            # Look for geographic patterns
+            cities = [r.get('city') for r in rows if r.get('city')]
+            top_city = max(set(cities), key=cities.count) if cities else None
+            
+            if top_hcp:
+                summary_text = f"The current analysis highlights **{top_hcp}** as a lead performer"
             else:
-                formatted = f"{val:,}"
-            parts.append(f"{mc.replace('_', ' ')}: {formatted}")
-        if parts:
-            lines.append(f"- {', '.join(parts)}")
+                summary_text = "The analysis identifies a high-performing cohort"
+                
+            if metric_cols:
+                m_name = metric_cols[0].replace('_', ' ').title()
+                summary_text += f" with a {m_name} of {top_val:,}."
+            if top_city:
+                summary_text += f" Geographically, **{top_city}** shows a significant concentration of high-volume activity."
+        
+        lines.append(summary_text + "\n")
+    
+    lines.append("### Key Insights\n")
+    if total > 0:
+        # If it's a single aggregate row, provide a specific insight about the total
+        if total == 1 and not label_col:
+            val = rows[0].get(metric_cols[0], 0) if metric_cols else 0
+            lines.append(f"- **Market Presence:** The identified total of **{val:,}** represents a significant segment of the target market based on the current filters.")
+        else:
+            # Insight 1: Market Leader
+            leader = rows[0]
+            l_name = leader.get(label_col)
+            if l_name:
+                lines.append(f"- **Top Performer:** **{l_name}** is currently outpacing the peer group in this segment. This indicates a strong adoption curve and high patient engagement.")
+            else:
+                lines.append("- **Market Leader:** The top-ranked records show high volume and significant market engagement within this segment.")
+        
+        # Insight 2: Geographic Hotspot
+        states = [r.get('state') for r in rows if r.get('state')]
+        if states:
+            top_state = max(set(states), key=states.count)
+            lines.append(f"- **Regional Focus:** There is a notable concentration of high-performing HCPs in **{top_state}**, suggesting this region is a key driver for the selected metrics.")
+        
+        # Insight 3: Payer/Specialty Outlier
+        specialties = [r.get('primary_specialty') for r in rows if r.get('primary_specialty')]
+        if specialties:
+            top_spec = max(set(specialties), key=specialties.count)
+            lines.append(f"- **Specialty Dominance:** **{top_spec}** specialists represent the largest cohort among the top {min(total, 10)} records, confirming their pivotal role in the market.")
 
-    if total > 10:
-        lines.append(f"- *…and {total - 10} more records*")
+        # if total > 10:
+        #     lines.append(f"\n*Analysis based on the top 10 of {total} total records. See the full table for a complete list.*")
+        pass
+    else:
+        lines.append("- No specific insights available for this empty result set.")
 
-    lines.append("\n**Sources checked:** Arcutis data")
+    lines.append("\n**Sources checked:** Arcutis Prescribing Data")
     return "\n".join(lines)
 
 
@@ -645,74 +702,84 @@ class SQLAgent:
             timeout_sec = max(30.0, float(timeout_raw))
         except ValueError:
             timeout_sec = 120.0
+        retry_raw = (os.getenv("AZURE_OPENAI_MAX_RETRIES") or "3").strip()
+        try:
+            max_retries = max(0, min(5, int(retry_raw)))
+        except ValueError:
+            max_retries = 3
         self._client = AzureOpenAI(
             api_key=settings.azure_openai_api_key,
             azure_endpoint=settings.azure_openai_endpoint,
             api_version=settings.azure_openai_api_version,
             timeout=timeout_sec,
-            max_retries=2,
+            max_retries=max_retries,
         )
 
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        retry=retry_if_exception_type(RateLimitError),
+        reraise=True
+    )
     def _chat(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
-        resp = self._client.chat.completions.create(
-            model=settings.azure_openai_deployment,
-            messages=messages,
-            temperature=0,
-            max_tokens=max_tokens,
-        )
-        return (resp.choices[0].message.content or "").strip()
+        try:
+            resp = self._client.chat.completions.create(
+                model=settings.azure_openai_deployment,
+                messages=messages,
+                temperature=0,
+                max_tokens=max_tokens,
+            )
+            return (resp.choices[0].message.content or "").strip()
+        except RateLimitError as e:
+            logger.warning(f"Rate limit hit: {e}. Retrying...")
+            raise
 
     def _generate_sql(
         self,
         user_text: str,
         db_state: Optional[DatabaseState],
         history: list[dict[str, Any]] | None,
+        anchor_sql: Optional[str] = None,
         correction_hint: str = "",
     ) -> str:
-        schema = _schema_block(db_state)
-        erd_context = ""
-        if not use_sqlite_backend():
-            try:
-                erd_context = (read_erd_markdown(max_chars=32000) or "").strip()
-            except Exception:
-                erd_context = ""
-        live_catalog = _live_db_tables_context(db_state)
-        retrieval_context = ""
-        try:
-            # Semantic similarity over ERD chunks; helps table/column inference when
-            # user wording does not exactly match schema terms.
-            from schema_rag import retrieval_context_for_nl_question
+        from text_to_sql_prompt import build_text_to_sql_prompt
+        from pharma_schema import read_erd_markdown
+        from schema_rag import retrieval_context_for_nl_question
 
+        erd_context_path = None # Use default
+        live_catalog = _live_db_tables_context(db_state)
+        try:
+            from schema_rag import retrieval_context_for_nl_question
             retrieval_context = (retrieval_context_for_nl_question(user_text) or "").strip()
         except Exception:
+            logger.warning("Schema RAG retrieval failed", exc_info=True)
             retrieval_context = ""
-        hist = ""
+        
+        # conversation_context in build_text_to_sql_prompt expects a string
+        hist_str = ""
         if history:
             last_msgs = history[-6:]
-            hist = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in last_msgs)
-        system = ARCUTIS_SYSTEM_PROMPT
-        if use_sqlite_backend():
-            user = (
-                "Generate SQL only, wrapped in <sql>...</sql>. "
-                "Output must be a single SELECT query with WHERE and LIMIT and no schema probing.\n\n"
-                f"Workbook schema:\n{schema}\n\n"
-                f"LIVE_DB_TABLES:\n{live_catalog}\n\n"
-                f"RETRIEVAL (embedding similarity):\n{retrieval_context or '(none)'}\n\n"
-                f"Conversation context:\n{hist or '(none)'}\n\n"
-                f"Question:\n{user_text}\n\n"
-                f"{correction_hint}"
-            )
-        else:
-            user = (
-                "Generate SQL only, wrapped in <sql>...</sql>. "
-                "Output must be a single SELECT query using only ERD tables/columns, include WHERE and LIMIT, and avoid schema probing.\n\n"
-                f"ERD_CONTEXT:\n{erd_context or '(none)'}\n\n"
-                f"LIVE_DB_TABLES:\n{live_catalog}\n\n"
-                f"RETRIEVAL (embedding similarity):\n{retrieval_context or '(none)'}\n\n"
-                f"Conversation context:\n{hist or '(none)'}\n\n"
-                f"Question:\n{user_text}\n\n"
-                f"{correction_hint}"
-            )
+            hist_str = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in last_msgs)
+
+        prompt_parts = build_text_to_sql_prompt(
+            user_text,
+            db_dialect="PostgreSQL" if not use_sqlite_backend() else "SQLite",
+            conversation_context=hist_str,
+            anchor_sql=anchor_sql,
+            retrieval_context=retrieval_context,
+            live_db_tables_context=live_catalog,
+            workbook_sqlite_mode=use_sqlite_backend()
+        )
+        
+        system = prompt_parts.system
+        user = prompt_parts.user
+        
+        # Force the tag instruction into the user prompt for maximum compliance
+        user += "\n\nIMPORTANT: Return ONLY the SQL wrapped in <sql>...</sql> tags. No other text."
+        
+        if correction_hint:
+            user += f"\n\n{correction_hint}"
+
         raw = self._chat(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             max_tokens=min(3000, max(600, int(settings.openai_max_tokens or 3000))),
@@ -770,12 +837,39 @@ class SQLAgent:
         requested_months = _requested_trend_months(question)
         # Give the LLM ALL rows (no slicing) so it never hallucinate "sample shown"
         display_rows = rows[:50]
-        system = ARCUTIS_SYSTEM_PROMPT
+        total_rows = len(rows)
+        requested_n = _requested_top_n(question)
+        requested_months = _requested_trend_months(question)
+        # Give the LLM ALL rows (no slicing) so it never hallucinate "sample shown"
+        display_rows = rows[:50]
+        
+        system = (
+            "You are the Arcutis Data Assistant, a world-class pharmaceutical data analyst. "
+            "Your goal is to transform raw SQL results into strategic, high-level narratives for business executives. "
+            "NEVER start by saying 'I found X records' or 'Here is the data'. Start directly with the insight.\n\n"
+            "## RESPONSE GUIDELINES\n"
+            "- **Structure:** ALWAYS start with a '### Summary' followed by '### Key Insights'.\n"
+            "- **Summary:** Provide a concise, 1-2 sentence high-level takeaway. \n"
+            "  * If the data is a COUNT or TOTAL (e.g. 'How many HCPs...'), lead with the number: 'There are **26,359** HCPs matching your criteria.'\n"
+            "  * Otherwise, focus on the 'who' and 'where'. e.g., 'Florida dermatologists are showing the highest engagement...'\n"
+            "- **Key Insights:** Provide 3 thematic bullet points. Do NOT list rows. Synthesize the rows into patterns.\n"
+            "  * For COUNTS, explain what the total represents in the context of the market.\n"
+            "  1. **Leader Analysis:** Who is at the top/bottom and why? (e.g. 'high TRx volume' or 'diverse payer mix').\n"
+            "  2. **Regional/Specialty Patterns:** e.g. 'Concentration is highest in Miami/Orlando corridors.'\n"
+            "  3. **Payer/Market Insights:** e.g. 'Commercial share is significantly higher among the top 5 performers.'\n"
+            "- **Visuals:** ALWAYS recommend a chart if comparison data exists.\n"
+            "- **Tone:** Insight-driven, strategic, and professional.\n\n"
+            "Example JSON format:\n"
+            "{\n"
+            "  \"answer_text\": \"### Summary\\nZORYVE volume in the Midwest is stabilizing, with **Elevance Health** maintaining a dominant 45% share among top performers...\\n\\n### Key Insights\\n- **Geographic Concentration:** Illinois and Wisconsin lead the region, accounting for 65% of total volume.\\n- **Payer Mix Outliers:** While Elevance is dominant, **Centene Corp** shows a growing footprint in Iowa...\",\n"
+            "  \"chart_recommendation\": { \"show_chart\": true, \"chart_type\": \"bar\", \"x_axis\": \"payer\", \"y_axis\": \"volume\", \"title\": \"Top 3 Payers by Volume\" }\n"
+            "}"
+        )
         user = (
-            f"Question:\n{question}\n\n"
-            f"Total rows returned: {total_rows}\n"
-            f"Data rows (use these to populate answer_text):\n"
-            f"{json.dumps(display_rows, ensure_ascii=True, default=str)}"
+            f"USER QUESTION:\n{question}\n\n"
+            f"DATA RESULTS (Total {total_rows} rows):\n"
+            f"{json.dumps(display_rows, default=str)}\n\n"
+            "Generate the JSON response now."
         )
         try:
             raw = self._chat(
@@ -816,9 +910,9 @@ class SQLAgent:
         display_rows = rows[:50]
         total = len(rows)
         simple_system = (
-            "You are a pharmaceutical data analyst. Analyse the data rows provided and answer the "
-            "question clearly and concisely. Structure your answer with '### Summary' and "
-            "'### Key Insights' sections. Base every statement on the actual data rows given. "
+            "You are a pharmaceutical data analyst. Analyze the data rows provided and answer the "
+            "question clearly and conversationally. Use a narrative style that highlights the most "
+            "important figures first. Base every statement on the actual data rows given. "
             "Never refuse to answer. Never say you can only help with certain topics."
         )
         simple_user = (
@@ -851,6 +945,7 @@ class SQLAgent:
         user_text: str,
         history: list[dict[str, Any]] | None = None,
         db_state: Optional[DatabaseState] = None,
+        anchor_sql: Optional[str] = None,
     ) -> AgentResponse:
         if not (user_text or "").strip():
             return AgentResponse(content="Please enter a question.")
@@ -865,10 +960,11 @@ class SQLAgent:
             step_error: str | None = None
             correction_hint = ""
 
-            for attempt in range(3):
+            max_sql_attempts = _sql_max_attempts()
+            for attempt in range(max_sql_attempts):
                 try:
                     sql = self._generate_sql(
-                        user_text, db_state, history, correction_hint=correction_hint
+                        user_text, db_state, history, anchor_sql=anchor_sql, correction_hint=correction_hint
                     )
                 except RuntimeError as gen_exc:
                     # LLM returned a canned rejection or no SQL at all — treat as step_error
@@ -878,7 +974,7 @@ class SQLAgent:
                         "SQLAgent: _generate_sql attempt %d failed: %s — will retry.",
                         attempt + 1, gen_exc,
                     )
-                    if attempt < 2:
+                    if attempt < max_sql_attempts - 1:
                         correction_hint = (
                             f"[CORRECTION REQUIRED — ATTEMPT {attempt + 2}]\n"
                             f"Your previous response did not contain a SQL query.\n"
@@ -888,6 +984,23 @@ class SQLAgent:
                             "Write the SQL now."
                         )
                     continue
+                except Exception as gen_exc:
+                    step_error = f"SQL generation failed: {gen_exc}"
+                    logger.exception(
+                        "SQLAgent: _generate_sql attempt %d unexpected error",
+                        attempt + 1,
+                    )
+                    if attempt < max_sql_attempts - 1:
+                        correction_hint = (
+                            f"[CORRECTION REQUIRED — ATTEMPT {attempt + 2}]\n"
+                            f"Model/call error: {gen_exc}\n"
+                            "Return exactly one PostgreSQL <sql>...</sql> rooted on public.arcutis_data — "
+                            "simple SELECT, explicit WHERE, LIMIT when listing HCPs.\n"
+                            f"Original question: {user_text}"
+                        )
+                        continue
+                    sql = ""
+                    break
                 llm_rounds += 1
 
                 validation, rows, step_error = self._validate_and_execute(sql, db_state)
@@ -904,9 +1017,35 @@ class SQLAgent:
                 if not step_error:
                     break
 
-                # Build progressively stricter correction hints for each retry.
-                if attempt == 0:
-                    if use_sqlite_backend():
+                # Build progressively stricter correction hints when another attempt remains.
+                if attempt < max_sql_attempts - 1:
+                    is_final_retry = attempt >= max_sql_attempts - 2
+                    if is_final_retry:
+                        if use_sqlite_backend():
+                            correction_hint = (
+                                "[CORRECTION REQUIRED — FINAL]\n"
+                                f"Previous SQL attempts failed.\n"
+                                f"Latest error: {step_error}\n"
+                                f"Latest SQL:\n{sql}\n\n"
+                                "Try a completely different, simpler approach.\n"
+                                "Use only the most basic SELECT with explicit column names, simple WHERE, and LIMIT.\n"
+                                "No CTEs, no subqueries, no CASE expressions unless absolutely required.\n"
+                                "Return exactly one <sql>...</sql>."
+                            )
+                        else:
+                            correction_hint = (
+                                "[CORRECTION REQUIRED — FINAL]\n"
+                                f"Previous SQL attempts failed.\n"
+                                f"Latest error: {step_error}\n"
+                                f"Latest SQL:\n{sql}\n\n"
+                                "Try a completely different, simpler SQL approach.\n"
+                                "REMINDER: state column uses 2-letter codes (NY not 'New York'). "
+                                "Use ILIKE for text filters. "
+                                "Cast TEXT numeric columns with ::numeric only when needed.\n"
+                                "No CTEs, no subqueries unless essential. "
+                                "Return exactly one <sql>...</sql>."
+                            )
+                    elif use_sqlite_backend():
                         correction_hint = (
                             "[CORRECTION REQUIRED — ATTEMPT 2]\n"
                             f"Previous SQL failed validation/execution.\n"
@@ -926,41 +1065,18 @@ class SQLAgent:
                             "Avoid using NULLIF(col, '') on integer columns — use IS NULL instead.\n"
                             "Do not invent identifiers. Return exactly one <sql>...</sql>."
                         )
-                elif attempt == 1:
-                    if use_sqlite_backend():
-                        correction_hint = (
-                            "[CORRECTION REQUIRED — ATTEMPT 3 — FINAL]\n"
-                            f"Two previous SQL attempts both failed.\n"
-                            f"Latest error: {step_error}\n"
-                            f"Latest SQL:\n{sql}\n\n"
-                            "Try a completely different, simpler approach.\n"
-                            "Use only the most basic SELECT with explicit column names, simple WHERE, and LIMIT.\n"
-                            "No CTEs, no subqueries, no CASE expressions unless absolutely required.\n"
-                            "Return exactly one <sql>...</sql>."
-                        )
-                    else:
-                        correction_hint = (
-                            "[CORRECTION REQUIRED — ATTEMPT 3 — FINAL]\n"
-                            f"Two previous SQL attempts both failed.\n"
-                            f"Latest error: {step_error}\n"
-                            f"Latest SQL:\n{sql}\n\n"
-                            "Try a completely different, simpler SQL approach.\n"
-                            "REMINDER: state column uses 2-letter codes (NY not 'New York'). "
-                            "Use ILIKE for text filters. "
-                            "Cast TEXT numeric columns with ::numeric only when needed.\n"
-                            "No CTEs, no subqueries unless essential. "
-                            "Return exactly one <sql>...</sql>."
-                        )
 
             if step_error:
-                return AgentResponse(
-                    content=(
-                        "I wasn't able to complete that query — could you try rephrasing? "
-                        "For example, specifying a region, time period, or metric often helps. "
-                        "I'm here to help with HCP data, ZORYVE TRx, territory performance, "
-                        "and related Arcutis insights."
-                    ),
-                    sql=sql or None,
+                # If we have some rows but also an error (unlikely), try to show what we found.
+                if rows:
+                    logger.warning("SQLAgent: step_error with rows, attempting narrative anyway.")
+                else:
+                    return AgentResponse(
+                        content=(
+                            "I encountered an issue while querying the data—this usually happens if the requested region or time period doesn't perfectly match the records. "
+                            "Try rephrasing with a specific 2-letter state code (e.g., 'FL') or a standard region name (e.g., 'New England')."
+                        ),
+                        sql=sql or None,
                     validation=validation,
                     results=rows,
                     all_queries=all_queries,
@@ -1003,9 +1119,8 @@ class SQLAgent:
             logger.exception("SQLAgent run failed")
             return AgentResponse(
                 content=(
-                    "I wasn't able to process that just now — could you try rephrasing? "
-                    "I'm here to help with HCP data, ZORYVE TRx, territory performance, "
-                    "payer mix, and related Arcutis insights."
+                    "I encountered a technical hiccup while processing your request. "
+                    "Please try rephrasing your question or check if the requested geography exists in the Arcutis dataset."
                 ),
                 sql=None,
                 validation=None,

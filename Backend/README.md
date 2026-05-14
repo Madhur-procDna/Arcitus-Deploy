@@ -1,12 +1,11 @@
 # Data Structured Agent (SDA)
-Natural-language **question → SQL → Postgres → answer** pipeline with **Sofie ERD**–grounded text-to-SQL (`src/ERD.md`), **embedding similarity** over the ERD for table/join hints (`schema_rag.py`), optional **Redis** caching, **LangSmith** tracing, and **Azure OpenAI** for generation + embeddings.
+Natural-language **question → SQL → Postgres → answer** pipeline with **Sofie ERD**–grounded text-to-SQL (`src/ERD.md`), **embedding similarity** over the ERD for table/join hints (`schema_rag.py`), **LangSmith** tracing, and **Azure OpenAI** for generation + embeddings. (Redis / server-side QA caching are not used.)
 ## Features
 - **Text-to-SQL** uses **`src/ERD.md`** plus **RAG**: each question is embedded; top similar ERD sections and FK join paths are passed to the model as **RETRIEVAL** (`schema_rag.py`, `text_to_sql_prompt.py`).
 - **Postgres** execution with timeouts, row caps, and retries on transient connection errors (`src/postgres_runner.py`).
 - **SQL safety** via SQLGlot: read-only checks, incomplete/truncated SQL guards, tokenizer errors handled cleanly (`src/sql_validate.py`).
-- **Redis** (optional): end-to-end QA cache; time-relative questions skip cache by default (`src/redis_cache.py`).
-- **Conversation context** for follow-ups, with optional Redis-backed history (`src/conversation_context.py`).
-- **Retries** for Azure HTTP, Postgres, and Redis cache I/O (`src/retry_utils.py`).
+- **Conversation context** for follow-ups (`src/conversation_context.py`) — in-process per API worker; clients can send ``prior_turns`` for multi-worker setups.
+- **Retries** for Azure HTTP and Postgres (`src/retry_utils.py`).
 - **LangSmith** tracing when `LANGCHAIN_API_KEY` / project are set (`src/langsmith_config.py`).
 ## Requirements
 - Python 3.10+
@@ -40,7 +39,6 @@ Tables in a non-`public` schema: set `PGSCHEMA=new_schema` or `SDA_PHARMA_SCHEMA
 | **Schema RAG** | `SDA_DISABLE_SCHEMA_RAG`, `SDA_SCHEMA_RAG_TOP_K`, `SCHEMA_RAG_DATA_DIR`, `SDA_SCHEMA_RAG_REBUILD`, `SDA_SCHEMA_RAG_MAX_CHARS`, `SDA_SCHEMA_RAG_PROMPT_CAP` |
 | **Postgres** | `PGHOST`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`; optional `PGPORT`, `PGSCHEMA` (or `SDA_PHARMA_SCHEMA` / `SDA_TAKEDA_SCHEMA` for qualified table names in RAG) |
 | **ERD** | `SDA_ERD_PATH` or `ERD_PATH` — markdown file used as schema ground truth (default `src/ERD.md`) |
-| **Redis** (optional) | `REDIS_HOST`, optional `REDIS_PORT`, `REDIS_DB`, `REDIS_PASSWORD`, `REDIS_ENABLED`, `REDIS_TTL_SECONDS` |
 | **LangSmith** (optional) | `LANGCHAIN_API_KEY`, `LANGCHAIN_PROJECT` |
 | **SQL generation** | `TEXT_TO_SQL_MAX_TOKENS` (default `2048` for long CTE queries) |
 | **Retries** | `RETRY_MAX_ATTEMPTS`, `RETRY_BACKOFF_BASE`, `RETRY_MAX_WAIT` |
@@ -52,7 +50,7 @@ From the **`src`** directory:
 cd src
 python qa_pipeline.py
 ```
-Enter questions at the prompt; an **empty line** exits. Multi-turn follow-ups use in-session (and optionally Redis) context.
+Enter questions at the prompt; an **empty line** exits. Multi-turn follow-ups use in-session context.
 
 ### HTTP API (Next.js / frontend)
 
@@ -74,7 +72,7 @@ Windows (from `Backend/`):
 - **GET** `/health` — liveness check.
 - **CORS**: defaults to `http://localhost:3000` and `http://127.0.0.1:3000`; override with env `CORS_ALLOW_ORIGINS` (comma-separated).
 
-Each `session_id` gets its own `ConversationBuffer` with Redis key `sda:api:session:{session_id}:turns` when Redis is enabled.
+Each `session_id` gets its own in-memory `ConversationBuffer` in that API process (use sticky sessions or ``prior_turns`` if you scale to multiple workers).
 
 ## Project layout
 ```
@@ -90,8 +88,6 @@ SDA/
     ├── text_to_sql_prompt.py
     ├── sql_validate.py
     ├── postgres_runner.py
-    ├── redis_cache.py
-    ├── redis_config.py
     ├── retry_utils.py
     ├── conversation_context.py
     ├── pharma_schema.py

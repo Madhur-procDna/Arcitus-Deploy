@@ -302,8 +302,10 @@ JOIN payers py ON py."Id" = e."PAYER"
 - Use clear aliases when joining multiple tables.
 - **SQL alias / FROM scope (avoids "missing FROM-clause entry" errors):** In *each* `SELECT`, every `alias.column` (in `SELECT`, `WHERE`, `HAVING`, `ORDER BY` at that level) must use an `alias` that appears in *that same* `SELECT`'s `FROM` / `JOIN` **or** is a lateral/correlated column from an outer row. A `WITH` cte is only available after you write `FROM cte_name AS alias` (or `JOIN … AS alias`) in the `SELECT` that uses it. **Never** list `x.col` in the final `SELECT` if `x` is only an alias *inside* a subquery; join or re-alias the CTE in the outer query. Pick names that do not shadow each other.
 - If aggregation is used, ensure every non-aggregated selected column is in GROUP BY.
-- Return ONLY raw SQL (no markdown fences, no preamble).
-- If the request cannot be answered from the provided schema, return exactly: -- ERROR: <short reason>
+- Match the requested grain before aggregating.
+- Return ONLY the SQL wrapped in `<sql>...</sql>` tags.
+- No preamble, no explanation, no other text.
+If the request cannot be answered from the provided schema, return exactly: -- ERROR: <short reason>
 
 {anchor_block}
 """
@@ -345,6 +347,10 @@ Execution checklist:
 12. IMPORTANT: Never add LIMIT to SQL unless user says top N, give me N, or limit to N. If user says show all or asks generally, write SQL with NO LIMIT clause.
 13. When **both** **`{h_table}`** and **`{r_table}`** are required, aggregate each at **rep × HCP × year × quarter** in CTEs, then join on **sales_rep_id**, **hcp_id**, **plan_year** / **plan_quarter** vs **`EXTRACT` from `activity_date`**; for **% of plan**, **LEFT JOIN** plan CTE to activity CTE (not the reverse).
 14. **CTEs and outer SELECT:** The final `SELECT` must `FROM` / `JOIN` every CTE (or subquery) whose columns it references, using a stable alias. Example: `WITH t AS (…) SELECT t.id FROM t` — not `SELECT t.id FROM other_table` unless `t` is joined. Same rule for Synthea double-quoted columns.
+17. **Mandatory Filters:** You MUST include every filter requested by the user in the `WHERE` clause (e.g., state, specialty, product, time period). NEVER omit a filter because you are unsure of the exact spelling or match.
+18. **Specialty Scope:** For any specialty-related question, search BOTH `primary_specialty` AND `secondary_specialty` using `OR` and `ILIKE` unless the user specifies only one.
+19. **Human-Readable Labels:** When listing HCPs or HCOs, ALWAYS include their names (`hcp_name` or `hco_name`), `city`, and `state` in the `SELECT` clause, even if the user didn't explicitly ask for them. This ensures charts and tables are readable.
+20. **Output format:** Wrap your final SQL in `<sql>...</sql>` tags.
 
 SQL:"""
 
@@ -396,7 +402,7 @@ Rules:
 - If the request cannot be answered from the provided catalog, return exactly: `-- ERROR:` followed by a short reason.
 
 {limit_instruction}
-- Return ONLY raw SQL (no markdown fences, no preamble).
+- Return ONLY the SQL wrapped in `<sql>...</sql>` tags (no markdown fences, no preamble).
 {anchor_block}
 """
 
@@ -430,7 +436,7 @@ Execution checklist:
 3. Infer joins only when a shared key column exists in both tables (e.g. same **NPI**, **ZIP**, **Month** name).
 4. Match the grain the user asked for before aggregating.
 5. Keep SQL compatible with **{db_dialect}** (SQLite types and functions).
-6. For ranking / \"top N\" / \"which N\", prefer **no** trailing **LIMIT** unless the user asked for a cap — order correctly.
+6. For ranking / "top N" / "best" / "which N", ALWAYS use **`ORDER BY <metric> DESC`** to ensure the highest values appear first. Prefer **no** trailing **LIMIT** unless the user asked for a specific cap.
 7. **Ratios / division in SQLite:** use **`CAST(... AS REAL)`** or **`1.0 *`** so you never rely on integer-only division (which truncates to 0).
 8. **Categorical WHERE:** do not assume values like `'Yes'` / `'Accepted'` — match the workbook’s real literals (often **`'Y'`**, **`'Full'`**, **`'Positive Engagement'`**, etc.); use **DISTINCT** on the column when unsure.
 9. **BR-004 / specialty crediting review:** Filter or list by **Specialty** vs **IC_Credit** / **Creditable** policy (e.g. Internal Medicine vs Infectious Disease) — **not** by **`ORDER BY` call count** unless the question asks for activity.
@@ -439,6 +445,18 @@ Execution checklist:
 12. **Traceability:** Do not **SELECT** or alias a column you cannot source from a table in **LIVE_DB_TABLES** (e.g. invented **Risk_Score**). Prefer **`COUNT`/`CASE`** from real columns.
 13. **ZIP vs territory leakage:** Misalignment = **same HCP**, territory from **ZIP→Alignment** **≠** territory on master/Dummy_Data — not “count of ZIPs per territory” in Alignment alone.
 14. **Multi-step questions:** If the user asks for several derived steps, use **CTEs** or **multiple subqueries** in one statement when possible so the deliverable is not “step 1 only.”
+15. **Specialty Spelling Correction:** If the user provides a specialty with a typo (e.g., "dermalogy", "derm", "dermotology"), you MUST map it to the closest valid specialty from the list in the ERD (e.g., "DERMATOLOGY"). Never ignore a specialty filter due to a typo.
+16. **Top Payers (Organizations vs People):** When asked for "Top N payers", you are being asked for institutional market share (e.g., United Health, Elevance), NOT HCP names. You MUST compare the aggregate volumes across `united_health`, `cvs_health`, `centene_corp`, `humana`, and `elevance_health`. Use `UNION ALL` to unpivot these column sums into a list of (payer_name, volume), then sort by volume DESC.
+    Example: `SELECT 'United Health' as payer, SUM(united_health) as vol FROM arcutis_data ... UNION ALL SELECT 'CVS Health', SUM(cvs_health) ... ORDER BY vol DESC LIMIT N`.
+17. **Mandatory Filters:** You MUST include every filter requested by the user in the `WHERE` clause (e.g., state, specialty, product, time period). NEVER omit a filter because you are unsure of the exact spelling or match.
+18. **Specialty Scope:** For any specialty-related question, search BOTH `primary_specialty` AND `secondary_specialty` using `OR`. Use **`ILIKE`** for PostgreSQL or **`LIKE ... COLLATE NOCASE`** for SQLite **UNLESS** the user specifies only one (e.g., 'primary specialty' or 'secondary specialty'). If they specify 'primary', you MUST filter ONLY on `primary_specialty`.
+19. **Human-Readable Labels:** When listing HCPs or HCOs, ALWAYS include their names (`hcp_name` or `hco_name`), `city`, and `state` in the `SELECT` clause. NEVER use `npi_id` as the primary label for a chart if `hcp_name` is available.
+ This ensures charts and tables are readable.
+20. **Output format:** Wrap your final SQL in `<sql>...</sql>` tags.
+21. **Performers / Names granularity (Drill-down):** If the user asks for 'performers', 'best performers', 'who are the names', or 'top providers' (especially after a high-level summary), they are almost always asking to **drill down into HCPs** (Healthcare Professionals). You MUST shift the grain to `hcp_name` (or `npi_id`) and `ORDER BY` the relevant metric `DESC`. Do NOT repeat the previous turn's segment-level or group-level aggregation unless they explicitly ask for 'top segments'.
+22. **Previous SQL Context:** Use the provided PREVIOUS SQL as a template for tables and filters, but do NOT feel obligated to keep the same GROUP BY or SELECT columns if the new question implies a different granularity (e.g., from Territory to HCP).
+23. **Entity Disambiguation:** 'Payers' refers to organizations (United, CVS, etc.). 'HCPs' or 'Providers' refers to individual people (Dr. Smith, etc.). If a user asks for 'Top Payers', NEVER return HCP names.
+24. **Regional / Segment Comparisons:** When asked to 'compare' regions, areas, or segments (e.g. 'Midwest vs South' or 'market composition by region'), you MUST aggregate data by that dimension (`GROUP BY region` or `GROUP BY area`). Do NOT return individual HCPs in these comparative overview questions unless the user explicitly asks for 'who are the people' or 'top providers'.
 
 SQL:"""
 

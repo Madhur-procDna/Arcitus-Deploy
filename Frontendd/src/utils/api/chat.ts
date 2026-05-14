@@ -1,5 +1,6 @@
 import type { ChartPayload } from '@/components/Chatscreen/QueryResultChart';
 import type { ResultTablePayload } from '@/components/Chatscreen/ResultTablePanel';
+import { normalizeBackendOrigin } from '@/config/sdaBackend';
 
 export type { ChartPayload, ResultTablePayload };
 
@@ -32,7 +33,7 @@ interface QueryResponse {
   error?: string;
   /** Wall-clock ms for the Python pipeline (FastAPI); also sent as X-Process-Time-Ms */
   duration_ms?: number;
-  /** True when the backend served this from Redis QA cache (same question, non-time-volatile). */
+  /** Legacy API field; Redis QA cache is not used — usually false or omitted. */
   cache_hit?: boolean;
   row_count?: number;
   sql?: string;
@@ -102,7 +103,7 @@ interface QueryParams {
   previousSql?: string;
   /** Recent Q→A pairs so the API can seed context when its buffer is empty (multi-turn / multi-worker). */
   priorTurns?: PriorTurn[];
-  /** When true, bypasses both local and Redis cache — always runs a fresh LLM call. */
+  /** When true, asks the backend for a fresh run (no server-side answer cache; Redis not used). */
   forceRefresh?: boolean;
 }
 
@@ -110,19 +111,28 @@ interface QueryParams {
  * Where to POST /query (JSON body — no query string; avoids URL length limits on previous_sql):
  * - In production → always use same-origin **POST /api/query** so Next.js server proxies to
  *   SDA_BACKEND_URL and browser CORS/network differences don't break requests.
- * - In development, if NEXT_PUBLIC_SERVER_URL is set → browser calls FastAPI **POST /query**.
- *   Use the API origin only (e.g. http://127.0.0.1:8000), not .../api.
- * - Else in development → same-origin **POST /api/query**.
+ * - In development → same-origin **POST /api/query** by default so Next attaches **X-API-Key**
+ *   (``SDA_BACKEND_API_KEY``) and matches session auth.
+ *
+ * Browser-direct FastAPI bypass (no proxy / no API key) is opt-in in development:
+ *   ``NEXT_PUBLIC_QUERY_DIRECT_BACKEND=1`` **and** set ``NEXT_PUBLIC_SERVER_URL`` to the FastAPI
+ *   origin (for convenience, mirror ``SDA_BACKEND_URL`` — same default documented in ``src/config/sdaBackend.ts``).
+ * Without ``NEXT_PUBLIC_SERVER_URL``, direct mode falls back to same-origin ``/api/query`` (proxied — unchanged from prior behaviour).
+ * Omitting ``NEXT_PUBLIC_QUERY_DIRECT_BACKEND`` avoids accidental silent 401 when the backend
+ * requires ``SDA_BACKEND_API_KEY``.
  */
 function buildQueryUrl(): string {
-  if (process.env.NODE_ENV === 'production') {
-    return '/api/query';
-  }
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    process.env.NEXT_PUBLIC_QUERY_DIRECT_BACKEND === '1'
+  ) {
+    const configured = process.env.NEXT_PUBLIC_SERVER_URL?.trim();
+    if (!configured) return '/api/query';
 
-  const direct = process.env.NEXT_PUBLIC_SERVER_URL?.trim().replace(/\/$/, '');
-  if (direct) {
-    const base = direct.replace(/\/api\/?$/, '');
-    return new URL('/query', base.endsWith('/') ? base : `${base}/`).toString();
+    let directRaw = configured;
+    directRaw = directRaw.replace(/\/api\/?$/, '');
+    const origin = normalizeBackendOrigin(directRaw);
+    return new URL('/query', `${origin}/`).toString();
   }
   return '/api/query';
 }
@@ -212,6 +222,20 @@ export const PHARMA_PARSE_ERROR_REPLY =
   "I wasn't able to read the response correctly. Could you try rephrasing your question? " +
   "I'm here to help with HCP data, ZORYVE TRx, territory performance, and related insights.";
 
+function publicFailureReplyFromPayload(bodyText: string): string {
+  try {
+    const data = JSON.parse(bodyText) as Partial<QueryResponse>;
+    const backendText =
+      (typeof data.response === 'string' && data.response.trim()) ||
+      (typeof data.error === 'string' && data.error.trim()) ||
+      '';
+    if (backendText) return backendText;
+  } catch {
+    // Fall through to the generic reply below.
+  }
+  return PHARMA_ASSISTANT_FALLBACK_REPLY;
+}
+
 const CANNED_FAILURE_REPLIES: readonly string[] = [
   PHARMA_ASSISTANT_PUBLIC_REPLY,
   OFFTOPIC_DENY_REPLY,
@@ -284,7 +308,7 @@ export const queryChat = async ({
   const bodyText = await response.text();
 
   if (!response.ok) {
-    return { ok: false, response: PHARMA_ASSISTANT_FALLBACK_REPLY };
+    return { ok: false, response: publicFailureReplyFromPayload(bodyText) };
   }
 
   let data: QueryResponse;
@@ -297,6 +321,13 @@ export const queryChat = async ({
   if (typeof data.duration_ms === 'number' && process.env.NODE_ENV === 'development') {
     console.info(`[SDA] query duration: ${data.duration_ms}ms`);
   }
+
+  /** Prefer non-empty trimmed text; JSON sometimes supplies whitespace-only ``answer_text``. */
+  const resolvedAnswerCopy = (() => {
+    const at = typeof data.answer_text === 'string' ? data.answer_text.trim() : '';
+    const rp = typeof data.response === 'string' ? data.response.trim() : '';
+    return at || rp || '';
+  })();
 
   if (data.success) {
     const chartPayload = parseChartPayload(data.chart);
@@ -320,8 +351,8 @@ export const queryChat = async ({
         : undefined;
     return {
       ok: true,
-      response: data.answer_text || data.response,
-      answer_text: data.answer_text || data.response,
+      response: resolvedAnswerCopy,
+      answer_text: resolvedAnswerCopy,
       data_table: Array.isArray(data.data_table) ? data.data_table : null,
       chart_recommendation: data.chart_recommendation,
       clarification_needed: typeof data.clarification_needed === 'string' ? data.clarification_needed : null,

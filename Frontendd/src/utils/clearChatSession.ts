@@ -5,6 +5,7 @@
 export function clearClientChatSession(): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem('chatSessionId');
+  localStorage.removeItem('chatSessionByChatId');
   sessionStorage.removeItem('pendingQuestion');
   sessionStorage.removeItem('pendingChatId');
   sessionStorage.removeItem('currentChatMessages');

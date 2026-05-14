@@ -82,53 +82,9 @@ def force_apply_azure_openai_from_dotenv() -> None:
         os.environ[lower] = val
 
 
-def force_apply_redis_from_dotenv() -> None:
-    """Set ``REDIS_*`` from project ``.env``, **overriding** existing OS values.
-
-    ``load_application_dotenv()`` only fills unset keys, so a stale ``REDIS_ENABLED=false``
-    in User/System env (Windows) can block ``src/.env`` from turning Redis on. This
-    applies Redis settings from ``src/.env`` first, then parent ``.env``, then ``cwd/.env``.
-    """
-    if not _force_override_enabled():
-        return
-    here = Path(__file__).resolve().parent
-    redis_keys = (
-        "REDIS_ENABLED",
-        "REDIS_HOST",
-        "REDIS_PORT",
-        "REDIS_DB",
-        "REDIS_PASSWORD",
-        "REDIS_TTL_SECONDS",
-        "REDIS_URL",
-        "REDIS_SOCKET_CONNECT_TIMEOUT",
-        "REDIS_SOCKET_TIMEOUT",
-    )
-    merged: dict[str, str] = {}
-    seen: set[Path] = set()
-    for path in (here / ".env", here.parent / ".env", Path.cwd() / ".env"):
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if resolved in seen or not resolved.is_file():
-            continue
-        seen.add(resolved)
-        data = _parse_dotenv_file(resolved)
-        for k in redis_keys:
-            if k in merged:
-                continue
-            raw = data.get(k)
-            if raw is None or not str(raw).strip():
-                continue
-            merged[k] = str(raw).strip()
-    for k, v in merged.items():
-        os.environ[k] = v
-
-
 def force_apply() -> None:
     """Apply selected ``.env`` keys that should override process environment."""
     force_apply_azure_openai_from_dotenv()
-    force_apply_redis_from_dotenv()
 
 
 def load_application_dotenv() -> None:

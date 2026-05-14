@@ -41,7 +41,7 @@ export interface ChartPayload {
 /** Structured chart recommendation from LLM JSON response (Task 4 format). */
 export interface ChartRecommendation {
   show_chart: boolean;
-  chart_type: 'bar' | 'line' | 'pie' | 'scatter' | 'none';
+  chart_type: 'bar' | 'line' | 'pie' | 'scatter' | 'donut' | 'none';
   x_axis: string;
   y_axis: string;
   title: string;
@@ -49,14 +49,20 @@ export interface ChartRecommendation {
 }
 
 /** ProcDNA chart color palette (from shared brand swatches). */
+/** ProcDNA chart color palette — modern, vibrant, and distinct. */
 const PALETTE = [
-  '#005CD9', // Dark Blue
+  '#005CD9', // Arcutis Primary Blue
   '#008CE3', // Mid-tone Blue
-  '#2C8C8C', // Dark Cyan
+  '#2C8C8C', // Teal
   '#D6454A', // Soft Red
-  '#57C785', // Shade of Green
-  '#36A463', // Green
-  '#FF8D1A', // Dark Yellow
+  '#57C785', // Emerald
+  '#FF8D1A', // Orange
+  '#8E44AD', // Purple
+  '#F39C12', // Dark Orange
+  '#2ECC71', // Green
+  '#3498DB', // Light Blue
+  '#E74C3C', // Red
+  '#16A085', // Dark Teal
 ];
 
 function num(v: unknown): number {
@@ -168,13 +174,9 @@ function resolveDataColumnKey(sampleRow: Record<string, unknown>, hint: string):
     // Broader label pattern — but exclude pure-count columns like "hcp_count".
     const k = keys.find((k2) =>
       /hcp|provider|physician|prescriber|doctor|name|city|state|region|specialty|month|year|date|period|time|category|label/i.test(k2) &&
-      !/_count$|^count$/i.test(k2)
+      !/count|sum|total|trx|nrx|units|vol|share|ratio|perc/i.test(k2)
     );
     if (k) return k;
-    // Fallback: use first column that doesn't look like a number/value
-    const nonValue = keys.find(k2 => !/trx|rx|prescriptions?|scripts|volume|total|nrx|count|value|amount/i.test(k2));
-    if (nonValue) return nonValue;
-    return keys[0] ?? '';
   }
   if (hl === 'value' || hl === 'trx' || hl === 'count' || hl === 'amount' || hl === 'y') {
     // Priority 1: pure TRx / prescription volume columns (e.g. zoryve_trx, total_trx)
@@ -259,16 +261,38 @@ function resolvePieValueColumnKey(
 
 function formatYAxisLabel(key: string): string {
   if (!key) return 'Value';
-  return key
-    .split('_')
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(' ');
+  return titleCaseFromKey(key);
 }
 
 function titleCaseFromKey(key: string): string {
+  if (!key) return '';
+  const kl = key.toLowerCase();
+  // Overrides for specific internal names
+  if (kl === 'other_bnst_incl_tcs_trx' || kl === 'other_bnst_trx') return 'Other BNST TRx';
+  if (kl === 'zoryve_trx') return 'ZORYVE TRx';
+  if (kl === 'total_2025_trx' || kl === 'all_brand_trx') return 'Total 2025 TRx';
+  if (kl === 'hcp_name') return 'HCP Name';
+  if (kl === 'npi_id') return 'NPI';
+  if (kl === 'primary_specialty') return 'Specialty';
+
+  // Handle payer mix share columns: centene_share_pct -> Centene Share (%)
+  if (kl.endsWith('_share_pct')) {
+    return kl
+      .replace('_share_pct', ' Share (%)')
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
   return key
     .replace(/_/g, ' ')
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .replace(/\bTrx\b/g, 'TRx')
+    .replace(/\bBnst\b/g, 'BNST')
+    .replace(/\bTcs\b/g, 'TCS')
+    .replace(/\bHcp\b/g, 'HCP')
+    .replace(/\bNpi\b/g, 'NPI')
+    .replace(/\bHco\b/g, 'HCO')
+    .replace(/\bPct\b/g, '(%)')
+    .trim();
 }
 
 function looksLikeTotalKey(key: string): boolean {
@@ -277,6 +301,8 @@ function looksLikeTotalKey(key: string): boolean {
 
 function isNumericLikeColumn(rows: Record<string, unknown>[], key: string): boolean {
   if (!rows.length) return false;
+  // ZIP/postal codes and long numeric identifiers should not behave as quantitative metrics.
+  if (/^(zip|postal|hcp_npi|npi)$/i.test(key) || /\.?npi(?:_|$)/i.test(key)) return false;
   let numericCount = 0;
   let checkedCount = 0;
   for (const row of rows.slice(0, Math.min(rows.length, 25))) {
@@ -294,43 +320,147 @@ function isNumericLikeColumn(rows: Record<string, unknown>[], key: string): bool
   return checkedCount > 0 && numericCount / checkedCount >= 0.8;
 }
 
+/** Payer mix / segmented columns often have sparse blanks — tolerate lower fill rate. */
+function likelyMultiSeriesMetricKey(key: string): boolean {
+  const n = key.toLowerCase();
+  return (
+    /payer|commercial|medicare|medicaid|cash|coupon|copay|pap|assist|benefit|tier|formulary|pbm|mco/.test(
+      n,
+    ) || /_trx$|trx_|_nrx$|nrx_|zoryve|bnst|tcs_/.test(n)
+  );
+}
+
+function isNumericLikeColumnForStack(rows: Record<string, unknown>[], key: string): boolean {
+  if (!rows.length) return false;
+  if (/^(zip|postal|hcp_npi|npi)$/i.test(key) || /\.?npi(?:_|$)/i.test(key)) return false;
+  const threshold = likelyMultiSeriesMetricKey(key) ? 0.5 : 0.8;
+  let numericCount = 0;
+  let checkedCount = 0;
+  for (const row of rows.slice(0, Math.min(rows.length, 25))) {
+    const value = row[key];
+    if (value == null || value === '') continue;
+    checkedCount++;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      numericCount++;
+    } else {
+      const s = String(value).replace(/,/g, '').trim();
+      const parsed = parseFloat(s);
+      if (!isNaN(parsed) && s.length > 0) numericCount++;
+    }
+  }
+  return checkedCount > 0 && numericCount / checkedCount >= threshold;
+}
+
+function pickStableBarLabelColumnKey(rows: Record<string, unknown>[]): string {
+  const keys = Object.keys(rows[0] ?? {});
+  if (!keys.length) return '';
+  const nonNumeric = keys.filter((k) => !isNumericLikeColumnForStack(rows, k));
+  const candidates = nonNumeric.length > 0 ? nonNumeric : keys;
+  const priority: RegExp[] = [
+    /^hcp_name$/i,
+    /^(segment|category|month|period|calendar|date)/i,
+    /^(region|territory|area|district|market|hco_name)$/i,
+    /^state$/i,
+    /^city$/i,
+    /label|name|cat$/i,
+    /^npi_id$/i, // NPI is last resort for labels
+  ];
+  for (const rx of priority) {
+    const hit = candidates.find((k) => rx.test(k));
+    if (hit) return hit;
+  }
+  const sorted = [...candidates].sort((a, b) => a.localeCompare(b));
+  return sorted[0] ?? keys[0];
+}
+
+function findStackableMetricKeys(rows: Record<string, unknown>[], labelKey: string): string[] {
+  const keys = Object.keys(rows[0] ?? {});
+  const DEMOGRAPHIC_COLS =
+    /^(city|state|region|area|zip|postal|npi|specialty|target|hco|practice|address|country|territory)/i;
+  return keys
+    .filter(
+      (k) =>
+        k !== labelKey &&
+        isNumericLikeColumnForStack(rows, k) &&
+        !looksLikeTotalKey(k) &&
+        !DEMOGRAPHIC_COLS.test(k) &&
+        !/id$|_id$|rank|decile|q[1-4]_\d{2}_target/i.test(k),
+    )
+    .sort((a, b) => a.localeCompare(b));
+}
+
+function tableSupportsStackedBars(rows: Record<string, unknown>[] | null | undefined): boolean {
+  if (!rows || rows.length < 2) return false;
+  const labelKey = pickStableBarLabelColumnKey(rows);
+  if (!labelKey) return false;
+  return findStackableMetricKeys(rows, labelKey).length >= 2;
+}
+
 function resolveStackedBarData(
   rows: Record<string, unknown>[] | null | undefined,
   chart: ChartPayload,
   rec?: ChartRecommendation,
-): { labels: string[]; datasets: { label: string; data: number[]; backgroundColor: string }[] } | null {
+): { labels: string[]; datasets: { label: string; data: number[]; backgroundColor: string }[] ; yAxisSuggested?: string } | null {
   if (!rows || rows.length < 2 || chart.kind !== 'bar') return null;
+
+  // Skip stacking for "Top N HCP" rankings unless it's an explicit breakdown query
+  const isHcpRanking = rows && rows.length > 0 && ('hcp_name' in rows[0] || 'hcp_npi' in rows[0] || 'npi_id' in rows[0]);
+  const isBreakdownQuery = (chart.title || '').toLowerCase().match(/mix|breakdown|share|split|break\s*out/);
+  if (isHcpRanking && !isBreakdownQuery) return null;
+
   const row0 = rows[0];
   const keys = Object.keys(row0);
-  if (keys.length < 3) return null;
+  if (keys.length < 2) return null;
 
-  const labelKey = rec?.x_axis
+  let labelKey = rec?.x_axis?.trim()
     ? resolveDataColumnKey(row0, rec.x_axis)
-    : (keys.find((k) => !isNumericLikeColumn(rows, k)) ?? keys[0]);
+    : pickStableBarLabelColumnKey(rows);
+  
+  if (!labelKey || isNumericLikeColumnForStack(rows, labelKey)) {
+    labelKey = pickStableBarLabelColumnKey(rows);
+  }
   if (!labelKey) return null;
 
-  const DEMOGRAPHIC_COLS = /^(city|state|region|area|zip|postal|npi|specialty|target|hco|practice|address|country|territory)/i;
-  const candidateMetrics = keys.filter((k) =>
-    k !== labelKey &&
-    isNumericLikeColumn(rows, k) &&
-    !looksLikeTotalKey(k) &&
-    !DEMOGRAPHIC_COLS.test(k) &&
-    !/id$|_id$|rank|decile|q[1-4]_\d{2}_target/i.test(k),
-  );
+  let candidateMetrics = findStackableMetricKeys(rows, labelKey);
+  
+  // If no stackable metrics found, but we have a chart request, try to find ANY numeric column
+  if (candidateMetrics.length === 0) {
+    candidateMetrics = keys.filter(k => k !== labelKey && !isNumericLikeColumnForStack(rows, k) === false);
+  }
 
-  // Use stacked bars only for true multi-series data.
-  if (candidateMetrics.length < 2 || candidateMetrics.length > 8) return null;
+  if (candidateMetrics.length === 0) return null;
+  const capped = candidateMetrics.slice(0, 12);
 
-  const labels = rows.map((r) => String(r[labelKey] ?? '').trim());
+  // Sort rows by total volume (sum of all metrics in the stack) for descending order
+  const sortedRows = [...rows].sort((a, b) => {
+    const sumA = capped.reduce((s, m) => s + num(a[m]), 0);
+    const sumB = capped.reduce((s, m) => s + num(b[m]), 0);
+    return sumB - sumA;
+  });
+
+  const labels = sortedRows.map((r) => String(r[labelKey] ?? '').trim());
   if (labels.every((l) => !l)) return null;
 
-  const datasets = candidateMetrics.map((metric, idx) => ({
-    label: titleCaseFromKey(metric),
-    data: rows.map((r) => num(r[metric])),
-    backgroundColor: PALETTE[idx % PALETTE.length],
-  }));
+  const allShare = capped.every((k) => looksLikePercentageColumn(k));
+  const yAxisSuggested = allShare ? 'Share (%)' : 'TRx / volume';
 
-  return { labels, datasets };
+  const datasets = capped.map((metric, idx) => {
+    const dsLabel = titleCaseFromKey(metric);
+    const dsData = sortedRows.map((r) => num(r[metric]));
+    // If only one metric, give each bar a different color. 
+    // Otherwise, each metric (dataset) gets its own uniform color for stacking.
+    const bgColor = capped.length === 1 
+      ? dsData.map((_, i) => PALETTE[i % PALETTE.length]) 
+      : PALETTE[idx % PALETTE.length];
+
+    return {
+      label: dsLabel,
+      data: dsData,
+      backgroundColor: bgColor as any,
+    };
+  });
+
+  return { labels, datasets, yAxisSuggested };
 }
 
 /**
@@ -342,7 +472,8 @@ function chartRecToPayload(
   dataTable: Record<string, unknown>[] | null | undefined,
 ): ChartPayload | null {
   if (!rec.show_chart || rec.chart_type === 'none') return null;
-  if (!dataTable || dataTable.length < 2) return null;
+  const minPts = rec.chart_type === 'bar' ? 1 : 2;
+  if (!dataTable || dataTable.length < minPts) return null;
 
   const row0 = dataTable[0];
   let xKey = resolveDataColumnKey(row0, rec.x_axis);
@@ -404,7 +535,7 @@ function chartRecToPayload(
  * Rejects titles that look like raw user queries (contain "?", start with quotes,
  * or are longer than 80 chars without a newline), falling back to a chart-type label.
  */
-function titleOf(chart: ChartPayload): string {
+function titleOf(chart: ChartPayload, stackedData?: { labels: string[]; datasets: { label: string }[] } | null): string {
   const raw = (chart.title || '').trim();
   const looksLikeQuery =
     raw.includes('?') ||
@@ -412,14 +543,33 @@ function titleOf(chart: ChartPayload): string {
     raw.startsWith("'") ||
     raw.length > 80 ||
     /^(show|are|is|what|which|who|how|give|list|find|tell|do|does|can)/i.test(raw);
+  
   if (!raw || looksLikeQuery) {
+    // For stacked bars, build a smarter fallback
+    if (chart.kind === 'bar' && stackedData && stackedData.labels.length > 0) {
+      const n = stackedData.labels.length;
+      const allShare = stackedData.datasets.every(d => looksLikePercentageColumn(d.label));
+      const metricLabel = allShare ? 'Payer Share (%)' : 'TRx Volume';
+      return `Top ${n} HCPs by ${metricLabel}`;
+    }
+    
+    // For line charts, try to be more descriptive if we have a metric name
+    if (chart.kind === 'line') {
+      const metric = chart.yAxisLabel && chart.yAxisLabel !== 'Value' ? chart.yAxisLabel : 'TRx Trend';
+      return `Monthly ${metric} Over Time`;
+    }
+
+    if (chart.kind === 'pie') {
+      return `Breakdown by ${chart.description || 'Category'}`;
+    }
+
     const kindLabels: Record<string, string> = {
-      bar: 'Bar Chart',
+      bar: 'Top HCPs by TRx',
       line: 'Trend Over Time',
-      pie: 'Breakdown by Segment',
-      scatter: 'Scatter Plot',
+      pie: 'Market Share Breakdown',
+      scatter: 'Relationship Analysis',
     };
-    return kindLabels[chart.kind] ?? 'Chart';
+    return kindLabels[chart.kind] ?? 'Data Visualization';
   }
   return raw;
 }
@@ -437,11 +587,85 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
 }) => {
   // Determine which chart payload to render
   const resolvedChart = useMemo((): ChartPayload | null => {
+    const stackedWide = dataTable ? tableSupportsStackedBars(dataTable) : false;
+    const recIsLine = chartRecommendation?.chart_type === 'line';
     let payload: ChartPayload | null = null;
-    if (chartRecommendation && dataTable) {
-      payload = chartRecToPayload(chartRecommendation, dataTable);
-    } else if (chart && Array.isArray(chart.data) && chart.data.length > 1) {
+    // Prefer backend bar payload when rows support stacking — avoids the LLM's single-y chart_rec
+    // collapsing multi-series payer data into one arbitrary metric.
+    const isHcpRanking = dataTable && dataTable.length > 0 && 
+      ('hcp_name' in dataTable[0] || 'hco_name' in dataTable[0] || 'payer' in dataTable[0] || 'name' in dataTable[0] || 'label' in dataTable[0]);
+    const isBreakdownQuery = (chart?.title || '').toLowerCase().match(/mix|breakdown|share|split|break\s*out/);
+    const skipStackingForRanking = isHcpRanking && !isBreakdownQuery;
+
+    if (
+      stackedWide &&
+      !recIsLine &&
+      !skipStackingForRanking &&
+      chart?.kind === 'bar' &&
+      Array.isArray(chart.data) &&
+      chart.data.length >= 1
+    ) {
       payload = chart;
+    } else if (chartRecommendation && dataTable) {
+      payload = chartRecToPayload(chartRecommendation, dataTable);
+    } else if (chart && Array.isArray(chart.data)) {
+      if (chart.kind === 'bar' && chart.data.length >= 1) {
+        payload = chart;
+      } else if (chart.data.length > 1) {
+        payload = chart;
+      }
+    }
+
+    if (
+      !payload &&
+      stackedWide &&
+      !recIsLine &&
+      !skipStackingForRanking &&
+      dataTable &&
+      dataTable.length > 1
+    ) {
+      const lk = pickStableBarLabelColumnKey(dataTable);
+      const mk = findStackableMetricKeys(dataTable, lk);
+      if (mk.length >= 2) {
+        payload = {
+          kind: 'bar',
+          data: dataTable.map((r) => ({
+            name: String(r[lk] ?? ''),
+            value: num(r[mk[0]]),
+          })),
+          title: 'Breakdown (stacked)',
+          description: '',
+          yAxisLabel: formatYAxisLabel(mk[0]),
+        };
+      }
+    }
+
+    if (
+      !payload &&
+      isHcpRanking &&
+      dataTable &&
+      dataTable.length >= 1
+    ) {
+      const lk = pickStableBarLabelColumnKey(dataTable);
+      // Find the best single metric to show as a combined bar
+      const totalKey = Object.keys(dataTable[0]).find(k => looksLikeTotalKey(k)) || 
+                       findStackableMetricKeys(dataTable, lk)[0] || 
+                       Object.keys(dataTable[0]).find(k => looksLikeMetricKey(k));
+      
+      if (totalKey) {
+        payload = {
+          kind: 'bar',
+          data: dataTable
+            .map((r) => ({
+              label: String(r[lk] ?? ''),
+              value: num(r[totalKey]),
+            }))
+            .sort((a, b) => b.value - a.value),
+          title: chart?.title || `Top ${dataTable.length} HCPs by ${titleCaseFromKey(totalKey)}`,
+          description: '',
+          yAxisLabel: formatYAxisLabel(totalKey),
+        };
+      }
     }
 
     if (!payload) return null;
@@ -457,11 +681,15 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
         .sort((a, b) => (parseMonthTime(a.name) ?? 0) - (parseMonthTime(b.name) ?? 0));
     }
 
-    // TRUNCATE OVERCROWDED CHARTS
-    // If a bar/pie chart has too many rows, slice to the top 10 to keep it readable.
-    if ((nextPayload.kind === 'bar' || nextPayload.kind === 'pie') && nextPayload.data.length > 15) {
-      nextPayload.data = nextPayload.data.slice(0, 10);
-      sourceData = sourceData.slice(0, 10);
+    // CHART DISPLAY CAP — always show at most 10 bars for readability.
+    // The full dataset remains in dataTable (used for CSV download).
+    const CHART_BAR_CAP = 10;
+    if (nextPayload.kind === 'bar' || nextPayload.kind === 'pie') {
+      // Ensure descending sort by value before slicing to the display cap.
+      nextPayload.data = [...nextPayload.data].sort((a, b) => num(b.value) - num(a.value));
+      
+      nextPayload.data = nextPayload.data.slice(0, CHART_BAR_CAP);
+      sourceData = sourceData.slice(0, CHART_BAR_CAP);
     }
 
     let metricColumn: string | undefined;
@@ -477,6 +705,20 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
       }
     }
     
+    // Do not relabel multi-series tables as a single-metric "Top N by X" bar.
+    if (stackedWide && nextPayload.kind === 'bar' && sourceData && sourceData.length > 0) {
+      const lk = pickStableBarLabelColumnKey(sourceData);
+      const multi = findStackableMetricKeys(sourceData, lk);
+      if (multi.length >= 2) {
+        metricColumn = undefined;
+        const allShare = multi.every((k) => looksLikePercentageColumn(k));
+        const metricLabel = allShare ? 'Payer Share (%)' : 'TRx Volume';
+        // Always set a meaningful title for stacked charts
+        nextPayload.title = `Top ${sourceData.length} HCPs by ${metricLabel}`;
+        yLabel = allShare ? 'Share (%)' : 'TRx / volume';
+      }
+    }
+
     if (metricColumn) {
       const formattedMetric = metricColumn
         .replace(/_/g, ' ')
@@ -485,11 +727,9 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
       // Override Y axis label
       yLabel = formattedMetric;
 
-      // Fix 2: Clean title instead of raw user query
-      const rowCount = sourceData.length;
+      // Override title — chart is capped to CHART_BAR_CAP bars; rowCount reflects that
+      const rowCount = sourceData.length; // already sliced to cap above
       const hasHcp = sourceData[0] && 'hcp_name' in sourceData[0];
-      
-      // Override title with cleanly formatted one
       if (hasHcp) {
         nextPayload.title = `Top ${rowCount} HCPs by ${formattedMetric}`;
       } else if (nextPayload.kind === 'pie' || nextPayload.kind === 'line') {
@@ -517,7 +757,11 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
   );
   const canvasRef = useRef<ChartJS<'bar' | 'line' | 'doughnut' | 'scatter'> | null>(null);
 
-  if (!resolvedChart || data.length <= 1) return null;
+  const minPts =
+    resolvedChart?.kind === 'bar' || resolvedChart?.kind === 'pie'
+      ? 1
+      : 2;
+  if (!resolvedChart || data.length < minPts) return null;
 
   const exportPng = () => {
     const c = canvasRef.current;
@@ -532,15 +776,22 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
 
   /** Shared chart wrapper styling. */
   const wrapClass = 'mt-4 rounded-xl border border-gray-200 bg-white p-4';
-  const values = data.map((x) => x.value);
-  const maxVal = values.length > 0 ? Math.max(...values) : 0;
-  const minVal = values.length > 0 ? Math.min(...values) : 0;
+  const vals = data.map((x) => x.value);
+  const yMin = vals.length > 0 ? Math.min(...vals) : 0;
+  let yMax = vals.length > 0 ? Math.max(...vals) : 100;
+  
+  // If all values are 0, set a small positive max so the scale isn't collapsed
+  if (yMax <= 0) {
+    yMax = 100; 
+  }
+
+  const yRange = yMax - yMin;
+  const yMinPadded = Math.max(0, yMin - yRange * 0.1);
+  const yMaxPadded = yMax + yRange * 0.1;
+  const maxVal = vals.length > 0 ? Math.max(...vals) : 0;
+  const minVal = vals.length > 0 ? Math.min(...vals) : 0;
   // If the fluctuation is less than 15% of the maximum value, zoom the Y-axis by not starting at zero.
   const shouldBeginAtZero = maxVal === 0 || (maxVal - minVal) / maxVal > 0.15;
-  /** When zoomed, pad Y so low values are not clipped against a tight floor/ceiling. */
-  const yAxisPad = 5;
-  const yMinPadded = minVal - yAxisPad;
-  const yMaxPadded = maxVal + yAxisPad;
 
   const exportBtn = (
     <button
@@ -553,12 +804,37 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
   );
 
   if (resolvedChart.kind === 'bar') {
+    // Cap the chart source rows to top 10 — full dataset is still in dataTable for CSV.
+    const CHART_ROW_CAP = 10;
+    
+    // Sort before slicing to ensure we show the true Top 10
+    const sortedForChart = dataTable ? [...dataTable].sort((a, b) => {
+      const lk = pickStableBarLabelColumnKey(dataTable);
+      const metrics = findStackableMetricKeys(dataTable, lk);
+      if (metrics.length >= 1) {
+        const sumA = metrics.reduce((s, m) => s + num(a[m]), 0);
+        const sumB = metrics.reduce((s, m) => s + num(b[m]), 0);
+        return sumB - sumA;
+      }
+      // Fallback to name/value if no other metrics found
+      return num(b.value) - num(a.value);
+    }) : [];
+
     const stackedSourceRows =
-      dataTable && dataTable.length > 0
-        ? dataTable
-        : (resolvedChart.data as Record<string, unknown>[]);
+      sortedForChart.length > 0
+        ? sortedForChart.slice(0, CHART_ROW_CAP)
+        : (resolvedChart.data as Record<string, unknown>[]).slice(0, CHART_ROW_CAP);
     const stacked = resolveStackedBarData(stackedSourceRows, resolvedChart, chartRecommendation);
     const isStacked = !!stacked;
+    const stackedXTitle =
+      isStacked && stackedSourceRows[0] && 'hcp_name' in stackedSourceRows[0]
+        ? 'HCP'
+        : isStacked
+          ? titleCaseFromKey(pickStableBarLabelColumnKey(stackedSourceRows))
+          : (resolvedChart.description || 'Category');
+    const stackedYTitle = isStacked
+      ? stacked?.yAxisSuggested || resolvedChart.yAxisLabel || 'Value'
+      : resolvedChart.yAxisLabel || 'Value';
     const barColors = data.map((_, idx) => PALETTE[idx % PALETTE.length]);
     const d = isStacked
       ? {
@@ -570,7 +846,10 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
           })),
         }
       : {
-          labels: data.map((x) => x.label.length > 12 ? x.label.substring(0, 12) + '...' : x.label),
+          labels: data.map((x) => {
+            const l = String(x.label || '').trim();
+            return l.length > 12 ? l.substring(0, 12) + '...' : l;
+          }),
           datasets: [
             {
               label: resolvedChart.yAxisLabel || resolvedChart.title || 'Value',
@@ -583,7 +862,7 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
         };
     return (
       <div className={wrapClass}>
-        <h3 className="mb-3 text-base font-semibold text-[#0b5fa5]">{titleOf(resolvedChart)}</h3>
+        <h3 className="mb-3 text-base font-semibold text-[#0b5fa5]">{titleOf(resolvedChart, stacked ?? null)}</h3>
         <div style={{ minHeight: 300, width: '100%' }}>
           <Bar
             ref={canvasRef as never}
@@ -592,7 +871,10 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
               responsive: true,
               maintainAspectRatio: false,
               plugins: {
-                legend: { display: isStacked, position: 'bottom' },
+                legend: { 
+                  display: isStacked ? (stacked?.datasets ?? []).length > 1 : false, 
+                  position: 'bottom' 
+                },
                 tooltip: { 
                   callbacks: { 
                     title: (ctx) =>
@@ -604,13 +886,13 @@ export const QueryResultChart: React.FC<QueryResultChartProps> = ({
                 },
               },
               scales: {
-                x: { 
-                  title: { display: true, text: isStacked ? 'HCP' : (resolvedChart.description || 'Category') },
+                x: {
+                  title: { display: true, text: stackedXTitle },
                   ticks: { maxRotation: 45, minRotation: 45 },
                   stacked: isStacked,
                 },
                 y: {
-                  title: { display: true, text: isStacked ? 'Payer Share (%)' : (resolvedChart.yAxisLabel || 'Value') },
+                  title: { display: true, text: stackedYTitle },
                   beginAtZero: true,
                   ...(isStacked ? {} : (!shouldBeginAtZero ? { min: yMinPadded, max: yMaxPadded } : {})),
                   stacked: isStacked,

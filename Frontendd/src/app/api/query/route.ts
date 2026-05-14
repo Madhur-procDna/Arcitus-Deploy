@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { readSession } from '../auth/_lib';
+import { backendBaseCandidates, getServerSdaBackendUrl } from '@/config/sdaBackend';
 
-/** Allow long NL→SQL→DB→LLM runs (default 10 minutes). Set SDA_QUERY_PROXY_TIMEOUT_MS in .env.local if needed. */
-export const maxDuration = 300;
+/** Serverless max wall time for this route (platform-specific). Raise if NL→SQL runs longer than 5 min locally or on cloud. */
+export const maxDuration = 600;
 
 const _proxyMs = Number(process.env.SDA_QUERY_PROXY_TIMEOUT_MS);
 const PROXY_FETCH_MS = Math.max(
@@ -12,51 +12,12 @@ const PROXY_FETCH_MS = Math.max(
 
 /**
  * Server-side proxy to the Python FastAPI app (avoids browser CORS/preflight to the API port).
- * Set SDA_BACKEND_URL in .env.local (server-only), default http://127.0.0.1:8001.
- * Guard against stale shell-level SDA_BACKEND_URL values on 8002.
+ * Set ``SDA_BACKEND_URL`` in ``.env.local`` when it differs from ``DEFAULT_SDA_BACKEND_URL``.
  */
-function resolveBackendBase(): string {
-  const raw = process.env.SDA_BACKEND_URL?.replace(/\/$/, '') || 'http://127.0.0.1:8001';
-  try {
-    const u = new URL(raw);
-    if (u.port === '8001') {
-      u.port = '8001';
-      return u.origin;
-    }
-    return u.origin;
-  } catch {
-    return 'http://127.0.0.1:8001';
-  }
-}
-
-const BACKEND = resolveBackendBase();
-
-/** On Windows, Node sometimes resolves 127.0.0.1 vs localhost differently — try both. */
-function backendBaseCandidates(primary: string): string[] {
-  const out: string[] = [primary];
-  try {
-    const u = new URL(primary);
-    if (u.hostname === '127.0.0.1') {
-      u.hostname = 'localhost';
-      out.push(u.origin);
-    } else if (u.hostname === 'localhost') {
-      u.hostname = '127.0.0.1';
-      out.push(u.origin);
-    }
-  } catch {
-    /* ignore */
-  }
-  return [...new Set(out)];
-}
+const BACKEND = getServerSdaBackendUrl();
 
 export async function POST(req: NextRequest) {
-  const session = await readSession();
-  if (!session.authenticated) {
-    return NextResponse.json(
-      { success: false, response: '', error: 'Unauthorized. Please log in.' },
-      { status: 401 },
-    );
-  }
+  // Bypassed server-side auth as requested.
 
   const ct = req.headers.get('content-type') || '';
   let bodyText: string;
@@ -148,9 +109,9 @@ export async function POST(req: NextRequest) {
       response: '',
       error: [
         `Python API is not reachable (tried: ${tried}).`,
-        `Configured base URL: ${BACKEND} (set SDA_BACKEND_URL in Frontendd/.env.local if you use another port, e.g. 8001 — then restart npm run dev).`,
+        `Configured base URL: ${BACKEND} — set SDA_BACKEND_URL in Frontendd/.env.local to override (see DEFAULT_SDA_BACKEND_URL in src/config/sdaBackend.ts), then restart npm run dev.`,
         'Start the API from Backend\\src: python -m uvicorn api_server:app --host 127.0.0.1 --port <PORT>',
-        'Port must match SDA_BACKEND_URL in Frontendd/.env.local (e.g. 8000 or 8001). Or: cd Backend then .\\run_api.ps1',
+        'Port must match SDA_BACKEND_URL. Or: cd Backend then .\\run_api.ps1',
         `Confirm in browser: ${healthUrl} → {"status":"ok"}`,
         `fetch: ${msg}`,
       ].join('\n'),

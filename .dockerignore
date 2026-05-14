@@ -1,0 +1,12 @@
+# Repo root — used when Docker Compose ``build.context`` is this directory.
+
+.git
+**/node_modules
+**/.next
+**/__pycache__
+**/.venv
+**/*.pyc
+Backend/src/.env
+Frontendd/.env.local
+*.pem
+.DS_Store

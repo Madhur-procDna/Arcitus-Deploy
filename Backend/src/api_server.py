@@ -10,6 +10,7 @@ Frontend (Next.js): set ``NEXT_PUBLIC_SERVER_URL=http://127.0.0.1:8000``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -32,14 +33,12 @@ if str(_SRC) not in sys.path:
 
 from env_loader import (  # noqa: E402
     force_apply_azure_openai_from_dotenv,
-    force_apply_redis_from_dotenv,
     load_application_dotenv,
 )
 from langsmith_config import init_langsmith_tracing  # noqa: E402
 
 load_application_dotenv()
 force_apply_azure_openai_from_dotenv()
-force_apply_redis_from_dotenv()
 init_langsmith_tracing()
 
 from conversation_context import ConversationBuffer  # noqa: E402
@@ -49,13 +48,78 @@ from qa_pipeline import (  # noqa: E402
     run_question_pipeline_turn,
     sanitize_user_visible_text,
     strip_sql_from_nl_chat_markup,
+    _CHAT_ONLY_RE,
+    _DIAGNOSTIC_EXPLANATION_RE,
+    _EXPLICIT_CHART_RE,
+    _PHARMA_SIGNAL_RE,
+    ensure_fallback_chart_from_rows,
+    _fallback_followup_questions,
     _generate_followup_questions,
+    _suggest_chart,
 )
-from redis_cache import redis_qa_cache_status  # noqa: E402
 from fastapi import FastAPI, Query, Request  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
+
+
+def _coerce_chart_for_tabular_response(
+    question: str,
+    out: Dict[str, Any],
+    normalized: Dict[str, Any],
+) -> None:
+    """Prefer a chart whenever we return rows, except pure diagnostic prose asks (why/reason/explain…)."""
+    ql = (question or "").strip()
+    rows = normalized.get("data_table")
+    if normalized.get("clarification_needed"):
+        return
+    if not isinstance(rows, list) or len(rows) == 0:
+        return
+    if _DIAGNOSTIC_EXPLANATION_RE.search(ql) and not _EXPLICIT_CHART_RE.search(ql):
+        return
+    ct = str((normalized.get("chart_recommendation") or {}).get("chart_type") or "").lower()
+    existing = out.get("chart") if isinstance(out.get("chart"), dict) else None
+    ec_data = existing.get("data") if isinstance(existing, dict) else None
+    ec_kind = str(existing.get("kind") or "").lower() if isinstance(existing, dict) else ""
+    bar_ok = ec_kind == "bar" and isinstance(ec_data, list) and len(ec_data) >= 1
+    other_ok = isinstance(ec_data, list) and len(ec_data) >= 2
+    has_payload = isinstance(existing, dict) and (bar_ok or other_ok)
+
+    picked: Dict[str, Any] | None = None
+    if has_payload:
+        picked = dict(existing)
+    else:
+        picked = _suggest_chart(ql, rows) or ensure_fallback_chart_from_rows(ql, rows)
+
+    if isinstance(picked, dict) and isinstance(picked.get("data"), list):
+        pdata = picked["data"]
+        if len(pdata) >= 1:
+            out["chart"] = picked
+            k = str(picked.get("kind") or "bar").lower()
+            normalized["chart_recommendation"] = {
+                "show_chart": True,
+                "chart_type": k if k in ("bar", "line", "pie", "scatter") else "bar",
+                "x_axis": "name",
+                "y_axis": "value",
+                "title": str(picked.get("title") or ""),
+                "rationale": str(picked.get("description") or ""),
+            }
+
+
+def redis_qa_cache_status() -> dict[str, Any]:
+    """Backward-compatible health payload — Redis was removed from the stack."""
+    return {
+        "enabled": False,
+        "reachable": False,
+        "qa_pipeline_cache": "disabled (no Redis)",
+        "ttl_seconds": 0,
+        "detail": (
+            "QA answers and conversation context are not persisted to Redis. "
+            "Each worker keeps session buffers in RAM; use client-sent prior_turns "
+            "or sticky sessions behind a load balancer if you run multiple replicas."
+        ),
+    }
+
 
 _origins_raw = os.getenv(
     "CORS_ALLOW_ORIGINS",
@@ -66,6 +130,20 @@ _backend_api_key = (os.getenv("SDA_BACKEND_API_KEY") or "").strip()
 _max_sessions = max(32, int(os.getenv("SDA_MAX_SESSION_BUFFERS", "512")))
 
 _log = logging.getLogger("sda.api")
+
+# Payer / mix / breakdown questions already get good heuristic chips; skip an extra LLM round-trip.
+_FAST_FOLLOWUP_Q_RE = re.compile(
+    r"\b(payer[s]*|mix|mixture|commercial|medicare|medicaid|benefit|tier|formulary|copay|pbm|coupon|"
+    r"break\s*-?\s*out|breakdown|stacked|segment\s+share|portion)\b",
+    re.IGNORECASE,
+)
+
+
+def _prefer_instant_followup_chips(question: str) -> bool:
+    q = (question or "").strip()
+    if not q:
+        return False
+    return bool(_FAST_FOLLOWUP_Q_RE.search(q))
 
 
 def _strip_sources_checked_line(text: str) -> str:
@@ -316,6 +394,7 @@ def _strip_quarter_bias_from_response_text(text: str) -> str:
 def _normalize_structured_response(raw_answer: str, out: Dict[str, Any]) -> Dict[str, Any]:
     """Return standardized API payload fields expected by frontend."""
     parsed: Dict[str, Any] = {}
+    raw_stripped = (raw_answer or "").strip()
     try:
         candidate = json.loads(raw_answer) if raw_answer else {}
         if isinstance(candidate, dict):
@@ -323,7 +402,13 @@ def _normalize_structured_response(raw_answer: str, out: Dict[str, Any]) -> Dict
     except Exception:
         parsed = {}
 
-    answer_text = str(parsed.get("answer_text") or raw_answer or "").strip()
+    # If the LLM returned JSON with whitespace / empty ``answer_text``, do not discard the raw
+    # markdown narrative — otherwise JS treats ``answer_text: " "``` as truthy and hides ``response``.
+    from_json = parsed.get("answer_text")
+    if isinstance(from_json, str) and from_json.strip():
+        answer_text = from_json.strip()
+    else:
+        answer_text = raw_stripped
     # Always prefer the full un-truncated result_table from the backend over the LLM's data_table
     data_table = None
     rt = out.get("result_table")
@@ -333,8 +418,15 @@ def _normalize_structured_response(raw_answer: str, out: Dict[str, Any]) -> Dict
         data_table = parsed.get("data_table")
     chart_recommendation = parsed.get("chart_recommendation")
     chart = out.get("chart")
-    
-    if chart and isinstance(chart, dict) and isinstance(chart.get("data"), list) and len(chart.get("data", [])) > 1:
+    chart_data = chart.get("data") if isinstance(chart, dict) else None
+    chart_kind = str((chart or {}).get("kind") or "").lower()
+    min_pts = 1 if chart_kind == "bar" else 2
+    if (
+        chart
+        and isinstance(chart, dict)
+        and isinstance(chart_data, list)
+        and len(chart_data) >= min_pts
+    ):
         # Override LLM's chart recommendation with backend's superior heuristics
         chart_recommendation = {
             "show_chart": True,
@@ -472,7 +564,7 @@ _buffer_lock = Lock()
 
 
 def _get_buffer(session_id: str) -> ConversationBuffer:
-    """One conversation buffer per browser session (isolated Redis list key when Redis is on)."""
+    """One conversation buffer per browser session (RAM-only in this API worker)."""
     with _buffer_lock:
         if session_id not in _buffers:
             if len(_buffers) >= _max_sessions:
@@ -498,7 +590,7 @@ class _QueryPayload(BaseModel):
     previous_question: str | None = None
     previous_sql: str | None = None
     prior_turns: list[_ClientTurn] | None = None
-    force_refresh: bool = False  # when True, bypass cache and always run a fresh LLM call
+    force_refresh: bool = False  # Retained for clients; QA cache removed — every query is fresh
 
 
 def _prepare_buffer(
@@ -508,7 +600,7 @@ def _prepare_buffer(
     previous_sql: str | None,
     prior_turns: list[_ClientTurn] | None = None,
 ) -> ConversationBuffer:
-    """Sync Redis → memory, then optionally seed from client when buffer is still empty."""
+    """Sync in-memory turns, then seed from client when buffer is empty."""
     buf = _get_buffer(session_id)
     buf.sync_from_redis()
     pq = (previous_question or "").strip()
@@ -529,13 +621,12 @@ def _prepare_buffer(
 @app.get("/health")
 def health(
     request: Request,
-    full: bool = Query(False, description="Include redis_qa_cache diagnostics"),
+    full: bool = Query(False, description="Include legacy redis_qa_cache field (Redis not used)"),
 ) -> dict[str, Any]:
     """
     Liveness: ``{"status": "ok"}``.
 
-    With ``?full=1``, includes ``redis_qa_cache`` (reachable, TTL, connection errors).
-    If ``reachable`` is false, QA result caching will not read or write — start Redis or fix REDIS_* env.
+    With ``?full=1``, includes ``redis_qa_cache`` describing the static no-Redis configuration.
     """
     out: dict[str, Any] = {"status": "ok"}
     if full:
@@ -640,6 +731,8 @@ async def query(request: Request) -> JSONResponse:
                 request_id=request_id,
             )
 
+    _ = force_refresh  # Accepted for API compatibility; no server-side QA cache remains.
+
     buf = _prepare_buffer(
         session_id,
         previous_question=previous_question,
@@ -673,13 +766,18 @@ async def query(request: Request) -> JSONResponse:
 
     buf_out = io.StringIO()
     try:
-        with contextlib.redirect_stdout(buf_out):
-            out = run_question_pipeline_turn(
-                question,
-                conversation=buf,
-                use_cache=not force_refresh,
-                trace_metadata={"session_id": session_id},
-            )
+        # Run the synchronous pipeline in a worker thread so uvicorn can still accept
+        # health checks and other requests during long Azure/DB work.
+        def _run_turn() -> dict[str, Any]:
+            with contextlib.redirect_stdout(buf_out):
+                return run_question_pipeline_turn(
+                    question,
+                    conversation=buf,
+                    use_cache=True,
+                    trace_metadata={"session_id": session_id},
+                )
+
+        out = await asyncio.to_thread(_run_turn)
     except Exception as e:
         elapsed = ms()
         _log.warning("/query exception after %dms: %s", elapsed, e)
@@ -708,10 +806,16 @@ async def query(request: Request) -> JSONResponse:
     if err:
         elapsed = ms()
         _log.info("/query done success=False (pipeline error) in %dms", elapsed)
+        visible = (ans or "").strip()
+        if not visible:
+            visible = (
+                "I wasn't able to complete that query against the data backend. "
+                "Please try again or rephrase (for example, top HCPs in Florida by TRx)."
+            )
         return _query_json(
             {
                 "success": False,
-                "response": (ans or "").strip(),
+                "response": visible,
                 "error": sanitize_user_visible_text(err) or err,
                 "sql": out.get("sql"),
                 "row_count": out.get("row_count", 0),
@@ -747,14 +851,18 @@ async def query(request: Request) -> JSONResponse:
         _MIN_RESPONSE_MS = 3000  # 3 seconds minimum for cache hits
         wait_ms = max(0, _MIN_RESPONSE_MS - elapsed)
         if wait_ms > 0:
-            time.sleep(wait_ms / 1000.0)
+            await asyncio.sleep(wait_ms / 1000.0)
         elapsed = ms()
     _log.info("/query done success=True in %dms (cache_hit=%s)", elapsed, out.get("cache_hit"))
     chat_nl = strip_sql_from_nl_chat_markup(ans)
     chat_nl = _strip_sources_checked_line(chat_nl)
     chat_nl = _strip_quarter_bias_from_response_text(chat_nl)
     normalized = _normalize_structured_response(chat_nl, out)
-    normalized["answer_text"] = _strip_quarter_bias(str(normalized.get("answer_text") or ""))
+    normalized["answer_text"] = _strip_quarter_bias(
+        str(normalized.get("answer_text") or "")
+    ).strip()
+    if not normalized["answer_text"]:
+        normalized["answer_text"] = (chat_nl or "").strip()
     fallback_pie_chart = None
     _is_pie_followup = bool(re.search(r"\b(pie|donut)\b", original_question or "", re.IGNORECASE))
     _sql_segment_count = len(normalized.get("data_table") or [])
@@ -781,6 +889,7 @@ async def query(request: Request) -> JSONResponse:
                 normalized["data_table"] = fallback_pie_chart["data"]
             else:
                 fallback_pie_chart = None  # SQL data is equally complete — don't override
+    _coerce_chart_for_tabular_response(original_question or question, out, normalized)
     # Generate follow-up suggestions — rows are optional context, answer text is enough.
     _followup_rows = (
         (normalized.get("data_table") or [])
@@ -788,17 +897,101 @@ async def query(request: Request) -> JSONResponse:
     )
     _followup_answer = normalized.get("answer_text") or ""
     _followup_questions: list = []
-    if _followup_answer.strip() and not out.get("cache_hit"):
-        try:
-            _followup_questions = _generate_followup_questions(
-                original_question or question, _followup_rows, _followup_answer
-            )
-        except Exception:
-            pass
 
+    is_pharma = bool(_PHARMA_SIGNAL_RE.search((original_question or question or "").strip()))
+
+    # Do NOT generate follow-up questions for greetings/chat-only replies.
+    followup_eligible = bool(_followup_answer.strip()) or (
+        is_pharma and not bool(_CHAT_ONLY_RE.match(original_question or ""))
+    )
+
+    if followup_eligible:
+        is_chat_only = False
+    else:
+        is_chat_only = bool(_CHAT_ONLY_RE.match(original_question or ""))
+
+    if followup_eligible and not is_chat_only:
+        pre_follow_ms = ms()
+        try:
+            main_t = float((os.getenv("AZURE_OPENAI_HTTP_TIMEOUT_SEC") or "120").strip())
+        except ValueError:
+            main_t = 120.0
+        try:
+            cap = float((os.getenv("SDA_FOLLOWUP_WALL_CAP_SEC") or "45").strip())
+        except ValueError:
+            cap = 45.0
+        wall_raw = (os.getenv("SDA_FOLLOWUP_WALL_SEC") or "").strip()
+        rows_n = len(_followup_rows) if isinstance(_followup_rows, list) else 0
+        proc_rows = int(out.get("row_count") or rows_n or 0)
+        instant_chips = _prefer_instant_followup_chips(original_question or question or "")
+        # Heavy or mix-style responses: skip the extra Azure call so the client returns sooner.
+        heavy = (
+            instant_chips
+            or proc_rows >= 10
+            or rows_n >= 10
+            or pre_follow_ms >= 50_000
+            or len(_followup_answer) >= 3800
+        )
+        if heavy:
+            try:
+                _followup_questions = _fallback_followup_questions(
+                    original_question or question, _followup_rows or []
+                )
+            except Exception:
+                _followup_questions = []
+        else:
+            if wall_raw:
+                try:
+                    budget = float(wall_raw)
+                except ValueError:
+                    budget = 28.0
+            else:
+                budget = min(28.0, max(12.0, main_t * 0.25))
+            budget = max(10.0, min(cap, budget))
+            try:
+                _followup_questions = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _generate_followup_questions,
+                        original_question or question,
+                        _followup_rows,
+                        _followup_answer,
+                    ),
+                    timeout=budget,
+                )
+            except asyncio.TimeoutError:
+                _log.warning(
+                    "/query follow-up generation exceeded %.0fs wall clock; heuristic chips only",
+                    budget,
+                )
+                try:
+                    _followup_questions = _fallback_followup_questions(
+                        original_question or question, _followup_rows or []
+                    )
+                except Exception:
+                    _followup_questions = []
+            except Exception:
+                try:
+                    _followup_questions = _fallback_followup_questions(
+                        original_question or question, _followup_rows or []
+                    )
+                except Exception:
+                    _followup_questions = []
+        if not _followup_questions:
+            try:
+                _followup_questions = _fallback_followup_questions(
+                    original_question or question, _followup_rows or []
+                )
+            except Exception:
+                _followup_questions = [
+                    "Can you break this down by region?",
+                    "What are the top HCPs in this category?",
+                    "Show me the monthly trend for this data."
+                ]
+
+    _api_prose = (normalized["answer_text"] or chat_nl or "").strip()
     body: Dict[str, Any] = {
         "success": True,
-        "response": sanitize_user_visible_text(chat_nl) or chat_nl,
+        "response": sanitize_user_visible_text(_api_prose) or _api_prose,
         "answer_text": normalized["answer_text"],
         "data_table": normalized["data_table"],
         "chart_recommendation": normalized["chart_recommendation"],

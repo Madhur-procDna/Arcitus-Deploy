@@ -73,7 +73,7 @@ function ResultRowsNlPreview({
   const slice = rows.slice(0, Math.max(1, maxRows));
   if (!slice.length) return null;
   return (
-    <div className="mt-3 rounded-lg border border-gray-100 bg-gray-50/60 px-3 py-2.5 text-sm text-gray-800">
+    <div className="mt-3 rounded-lg border border-gray-100 bg-gray-50/60 px-3 py-2.5 text-sm text-black">
       <p className="m-0 mb-2 text-xs font-medium text-black">
         Row-by-row view — full spreadsheet: use <span className="font-semibold text-black">Download CSV</span>{' '}
         below.
@@ -164,8 +164,16 @@ const MessageLeft: React.FC<MessageLeftProps> = ({
     if (wantExplicitChart) return true;
     const rec = meta?.chart_recommendation;
     if (rec && rec.show_chart === false) return false;
-    if (meta?.chart && Array.isArray(meta.chart.data) && meta.chart.data.length > 1) return true;
+    if (meta?.chart && Array.isArray(meta.chart.data)) {
+      const n = meta.chart.data.length;
+      const k = String(meta.chart.kind ?? '');
+      if (n >= 1 && (n >= 2 || k === 'bar' || k === 'pie')) return true;
+    }
     if (rec && rec.show_chart && rec.chart_type !== 'none') return true;
+    // Auto-chart fallback: if we have a data table and no explicit refusal, let QueryResultChart try to find a visual.
+    if (meta?.data_table && Array.isArray(meta.data_table) && meta.data_table.length >= 1) return true;
+    if (meta?.result_table && Array.isArray(meta.result_table.rows) && meta.result_table.rows.length >= 1)
+      return true;
     return false;
   }, [hasClarification, wantExplicitTable, wantExplicitChart, meta?.chart, meta?.chart_recommendation]);
 
@@ -173,7 +181,7 @@ const MessageLeft: React.FC<MessageLeftProps> = ({
   // in this context (they include individual HCP rows that don't match the chart segments).
   const isPieOrDonut = useMemo(() => {
     const recType = (meta?.chart_recommendation?.chart_type ?? '').toLowerCase();
-    const legacyType = (meta?.chart?.type ?? '').toLowerCase();
+    const legacyType = (meta?.chart?.kind ?? '').toLowerCase();
     // Use includes() not === so "pie chart", "donut chart", "donut" all match.
     return recType.includes('pie') || recType.includes('donut') || legacyType.includes('pie') || legacyType.includes('donut');
   }, [meta?.chart_recommendation, meta?.chart]);
@@ -181,16 +189,16 @@ const MessageLeft: React.FC<MessageLeftProps> = ({
   const markdownComponents = useMemo(() => {
     const base = {
       h3: (props: React.HTMLAttributes<HTMLHeadingElement>) => (
-        <h3 className="mt-4 mb-1 text-[15px] font-semibold text-[#0b5fa5] border-b border-[#0b5fa5]/20 pb-0.5" {...props} />
+        <h3 className="mt-4 mb-1 text-[15px] font-semibold text-black border-b border-black/20 pb-0.5" {...props} />
       ),
       h4: (props: React.HTMLAttributes<HTMLHeadingElement>) => (
-        <h4 className="mt-3 mb-1 text-sm font-semibold text-[#0b5fa5]" {...props} />
+        <h4 className="mt-3 mb-1 text-sm font-semibold text-black" {...props} />
       ),
       p: (props: React.HTMLAttributes<HTMLParagraphElement>) => (
-        <p className="mb-2 leading-6 text-gray-800" {...props} />
+        <p className="mb-2 leading-6 text-black" {...props} />
       ),
       strong: (props: React.HTMLAttributes<HTMLElement>) => (
-        <strong className="font-semibold text-gray-900" {...props} />
+        <strong className="font-semibold text-black" {...props} />
       ),
     };
     if (!replaceMarkdownTableWithNl || !resultTable) return base;

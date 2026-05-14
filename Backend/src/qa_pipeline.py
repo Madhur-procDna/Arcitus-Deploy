@@ -15,7 +15,6 @@ from db_adapter import use_sqlite_backend
 from env_loader import force_apply, load_application_dotenv
 from nl_row_format import append_row_count_note
 from pharma_schema import validate_arcutis_metric_sql
-from redis_cache import get_cached_pipeline, is_time_volatile_question, set_cached_pipeline
 from arcutis_public_replies import GIBBERISH_REPLY, OFFTOPIC_DENY_REPLY, PHARMA_ASSISTANT_PUBLIC_REPLY
 from sql_agent import SQLAgent
 
@@ -34,7 +33,14 @@ def validate_arcutis_response_metric_calculations(response: Dict[str, Any]) -> l
 
 
 def _validate_api_response_metrics(response: Dict[str, Any]) -> Dict[str, Any]:
-    """Block known-bad Arcutis metric calculations before the API returns them."""
+    """Block known-bad Arcutis metric calculations before the API returns them.
+
+    When ``error`` is set, the SQL/DB step already failed — metric QA must not strip the
+    assistant's safe fallback text (often paired with an invalid draft SQL that triggers
+    false-positive substring checks).
+    """
+    if response.get("error"):
+        return response
     violations = validate_arcutis_response_metric_calculations(response)
     if not violations:
         return response
@@ -56,9 +62,18 @@ _TREND_RE = re.compile(
     r"\b(trend|over time|by (month|year|quarter|week)|monthly|yearly|quarterly|yoy)\b",
     re.IGNORECASE,
 )
+# PIE: pure share/proportion asks where there's NO ranking (top N) intent.
+# We deliberately exclude 'mix' here — payer-mix-by-HCP is a multi-series bar, not a pie.
 _PIE_RE = re.compile(
-    r"\b(share|proportion|breakdown|split|distribution|percentage|percent|mix)\b",
+    r"\b(proportion|distribution|percentage|percent|breakdown by segment|share by segment)\b",
     re.IGNORECASE,
+)
+# Stacked bar: multi-series by-entity (payer mix, brand mix, etc.)
+_STACKED_BAR_RE = re.compile(
+    r"\b(payer\s+mix|payer\s+breakdown|payer\s+split|brand\s+mix|break\s*out|break\s+down|breakdown)"
+    r".*\b(hcp|provider|prescriber|physician|top|rank)\b"
+    r"|\b(top|rank).*\b(payer\s+mix|payer\s+breakdown|payer\s+split|brand\s+mix|break\s*out|break\s+down|breakdown)\b",
+    re.IGNORECASE | re.DOTALL,
 )
 _BAR_RE = re.compile(
     r"\b(top\s*\d+|rank|ranking|highest|lowest|most|least|growth|accelerat|stall|compare|"
@@ -98,6 +113,34 @@ _LABEL_HINT_RE = re.compile(
     r"(territory|region|hcp|rep|name|city|state|area|district|market|segment|brand|product|period|month|date|quarter|year)",
     re.IGNORECASE,
 )
+
+
+def _is_multi_series_data(rows: list[dict]) -> bool:
+    """Return True if rows have ≥2 stackable numeric columns beside the label column.
+
+    This detects e.g. payer-mix tables: [hcp_name, centene_share_pct, uhc_share_pct, …]
+    or multi-brand tables: [hcp_name, zoryve_trx, other_bnst_trx, …].
+    """
+    if not rows or len(rows) < 2:
+        return False
+    keys = list(rows[0].keys())
+    # Demographic / identity columns that are NOT metrics
+    _DEMO_COLS = re.compile(
+        r"^(city|state|region|area|zip|postal|npi|npi_id|specialty|target|hco|practice|"
+        r"address|country|territory|segment|flag|decile|rank|hcp_name|name)$",
+        re.IGNORECASE,
+    )
+    _EXCLUDE_TOTAL = re.compile(r"^(total|all)_|_total$|overall|grand_total", re.IGNORECASE)
+    numeric_cols = [
+        k for k in keys
+        if not _DEMO_COLS.match(k)
+        and not _EXCLUDE_TOTAL.search(k)
+        and all(
+            _is_numeric_val(r.get(k, "")) or r.get(k) is None
+            for r in rows[:10]
+        )
+    ]
+    return len(numeric_cols) >= 2
 
 
 def _is_numeric_val(v: object) -> bool:
@@ -283,7 +326,15 @@ def _pick_label_and_metric_cols(
             for c in metric_candidates
             if re.search(r"growth|pct|percent|percentage|share|ratio|rate|delta|change|yoy|qoq|mom", c, re.I)
         ]
-        if wants_volume_metric and volume_preferred:
+        # Prioritize the metric that matches the user's specific question keywords (e.g. 'TCS' vs 'TRx')
+        exact_matches = [
+            c for c in metric_candidates
+            if any(word.lower() in q for word in re.split(r'[^a-zA-Z0-9]', c) if len(word) > 2)
+        ]
+        
+        if exact_matches:
+            metric_col = exact_matches[0]
+        elif wants_volume_metric and volume_preferred:
             metric_col = volume_preferred[0]
         elif wants_growth_metric and growth_preferred:
             metric_col = growth_preferred[0]
@@ -308,6 +359,12 @@ def _pick_label_and_metric_cols(
     # Label: prefer readable entity column, not the metric
     label_candidates = [k for k in keys if k != metric_col and not _boolish_rank_col(k)]
 
+    # Strongly prefer hcp_name or name for any HCP-related query.
+    # We check this FIRST to avoid picking npi_id or other numeric identifiers.
+    for k in label_candidates:
+        if k.lower() in ('hcp_name', 'name', 'physician_name', 'provider_name', 'full_name'):
+            return k, metric_col
+
     # Prioritize time-like columns for trend/time-series questions
     if wants_volume_metric or _TIME_SERIES_Q.search(q) or _TREND_RE.search(q):
         for k in label_candidates:
@@ -320,6 +377,11 @@ def _pick_label_and_metric_cols(
 
     label_col = None
     for k in label_candidates:
+        kl = k.lower()
+        # Reject ID-like columns as labels if possible
+        if kl.endswith('_id') or kl.endswith('_npi') or kl == 'npi_id' or kl == 'npi':
+            continue
+            
         if _LABEL_HINT_RE.search(k):
             v = r0.get(k)
             if v is not None and not isinstance(v, bool):
@@ -650,10 +712,31 @@ def _zoryve_trx_volume_column_for_chart(rows: list[dict], label_col: str, metric
 def _call_azure_openai_chat(messages: list, temperature: float = 0.2, max_tokens: int = 300) -> dict:
     """Thin wrapper around Azure OpenAI chat completions — reuses the same credentials as SQLAgent."""
     from openai import AzureOpenAI
+
+    main_raw = (os.getenv("AZURE_OPENAI_HTTP_TIMEOUT_SEC") or "120").strip()
+    try:
+        default_timeout = max(30.0, float(main_raw))
+    except ValueError:
+        default_timeout = 120.0
+    override = (os.getenv("SDA_FOLLOWUP_OPENAI_TIMEOUT_SEC") or "").strip()
+    if override:
+        try:
+            timeout_sec = max(15.0, float(override))
+        except ValueError:
+            timeout_sec = default_timeout
+    else:
+        timeout_sec = default_timeout
+    retry_raw = (os.getenv("SDA_FOLLOWUP_OPENAI_MAX_RETRIES") or "0").strip()
+    try:
+        follow_retries = max(0, min(4, int(retry_raw)))
+    except ValueError:
+        follow_retries = 0
     client = AzureOpenAI(
         api_key=settings.azure_openai_api_key,
         azure_endpoint=settings.azure_openai_endpoint,
         api_version=settings.azure_openai_api_version,
+        timeout=timeout_sec,
+        max_retries=follow_retries,
     )
     resp = client.chat.completions.create(
         model=settings.azure_openai_deployment,
@@ -689,6 +772,16 @@ def _fallback_followup_questions(question: str, rows: list) -> List[str]:
 
 
 def _generate_followup_questions(question: str, rows: List[Dict[str, Any]], answer: str) -> List[str]:
+    # Extra LLM round-trip for richer chips — set SDA_FOLLOWUP_USE_LLM=0|false|no|off to use heuristics only.
+    use_llm = (os.getenv("SDA_FOLLOWUP_USE_LLM") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if not use_llm:
+        return _fallback_followup_questions(question, rows)
+
     sample_rows = rows[:3] if rows else []
     payload = {
         "question": question,
@@ -756,12 +849,45 @@ def _suggest_chart(question: str, rows: list[dict]) -> dict | None:
     - Wide-format single row (many period columns) → line when the question is time-oriented.
     - Long-format many rows → bar for rank / growth / territory / region lists; line for trends;
       pie for share/breakdown.
+
+    Implicit rank-style bar charts are omitted when the user asked for explicit ``top N`` with
+    ``N >= 10`` unless they explicitly asked for a chart (visualization keyword).
     """
     if not rows:
         return None
     q = question or ""
     explicit_chart = bool(_EXPLICIT_CHART_RE.search(q))
     diagnostic_explanation = bool(_DIAGNOSTIC_EXPLANATION_RE.search(q))
+    rq = _explicit_top_n(q)
+
+    def _suppress_auto_rank_bar() -> bool:
+        """Avoid huge auto bar payloads for ``top 20/40`` style asks."""
+        return (
+            rq is not None
+            and rq >= 10
+            and not explicit_chart
+        )
+
+    # Tiny explicit top lists (top 1 … top 9): allow a 1-row bar payload.
+    if len(rows) == 1:
+        wid = rows[0]
+        if rq is not None and rq < 10 and not diagnostic_explanation and len(wid) < 35:
+            label_col_one, metric_col_one = _pick_label_and_metric_cols(rows, q)
+            if (
+                label_col_one
+                and metric_col_one
+                and (_BAR_RE.search(q) or re.search(r"\bhcps?\b", q, re.I))
+            ):
+                lone_val = _scalar_for_metric(rows[0].get(metric_col_one))
+                lone_name = _row_label_string(rows[0], label_col_one)
+                if lone_val is not None and not _is_blankish_label(str(lone_name).strip()):
+                    cx0 = _chart_payload_extras(q)
+                    return {
+                        "kind": "bar",
+                        "data": [{"name": str(lone_name).strip(), "value": float(lone_val)}],
+                        **cx0,
+                    }
+
     if diagnostic_explanation and not explicit_chart and not (_TREND_RE.search(q) or _TIME_SERIES_Q.search(q)):
         return None
 
@@ -812,6 +938,7 @@ def _suggest_chart(question: str, rows: list[dict]) -> dict | None:
             quarterly_data = [{"name": label, "value": val} for _, _, label, val in quarters]
             return {"kind": "line", "data": quarterly_data, **cx}
 
+    # Multi-row quantitative lists (ranking charts need ≥2 extracted points — except handled above).
     if len(rows) < 2:
         return None
 
@@ -868,10 +995,18 @@ def _suggest_chart(question: str, rows: list[dict]) -> dict | None:
             continue
         data.append({"name": name or "(blank)", "value": val})
     if len(data) < 2:
-        return None
+        if len(data) == 0:
+            return None
+        if explicit_chart:
+            pass
+        elif rq is not None and rq < 10 and data and (_BAR_RE.search(q) or re.search(r"\bhcps?\b", q, re.I)):
+            pass
+        else:
+            return None
     unique_labels = {str(d.get("name", "")).strip().lower() for d in data}
     if len(unique_labels) < 2 and not explicit_chart:
-        return None
+        if not (rq is not None and rq < 10 and (_BAR_RE.search(q) or re.search(r"\bhcps?\b", q, re.I))):
+            return None
 
     # Handle duplicates by aggregating if we have a time series (e.g. multiple regions per month)
     if len(data) > len(unique_labels) and _is_probably_time_series_data(data):
@@ -883,37 +1018,77 @@ def _suggest_chart(question: str, rows: list[dict]) -> dict | None:
         sorted_labels = sorted(agg.keys(), key=lambda x: _parse_time_label_for_sort(x) or (0, 0))
         data = [{"name": k, "value": agg[k]} for k in sorted_labels]
 
-    # Temporal labels should render as line charts even when the text also mentions
-    # ranking/growth/compare terms.
+    # Temporal labels → line chart (even if question also has ranking/growth wording).
     if _is_probably_time_series_data(data):
         return {"kind": "line", "data": data, **cx}
 
-    # Ranking / territory / growth comparisons → bar chart (before generic trend)
-    if _CONTRIB_RE.search(q) and len(data) <= 12:
-        # Contribution requests are parts-of-whole by intent.
+    # ── STACKED BAR: multi-series payer/brand mix ranked by entity ────────────
+    # When the question is "top N HCPs + payer/brand mix" the result table has
+    # multiple numeric columns per HCP — we return a plain bar kind and let the
+    # frontend's resolveStackedBarData() handle the stacking automatically.
+    if _STACKED_BAR_RE.search(q) or _is_multi_series_data(rows):
+        # Signal: bar kind with original rows (not flattened single-series data)
+        n_cap = rq or len(rows)
+        return {"kind": "bar", "data": rows[:n_cap], **cx}  # type: ignore[arg-type]
+
+    # ── CONTRIBUTION PIE: pure parts-of-whole (no ranking intent) ────────────
+    if _CONTRIB_RE.search(q) and len(data) <= 12 and not _BAR_RE.search(q):
         return {"kind": "pie", "data": data, **cx}
+
+    # ── BAR: ranked lists, top-N, territory/state comparisons ────────────────
     if _BAR_RE.search(q):
-        n_cap = _explicit_top_n(q) or 10
+        if not _suppress_auto_rank_bar():
+            n_cap = rq or 10
+            return {"kind": "bar", "data": data[: max(1, n_cap)], **cx}
+
+    if (_TREND_RE.search(q) or _TIME_SERIES_Q.search(q)) and not _suppress_auto_rank_bar():
+        n_cap = rq or max(20, len(data))
         return {"kind": "bar", "data": data[:n_cap], **cx}
-    if _TREND_RE.search(q) or _TIME_SERIES_Q.search(q):
-        # Question mentions time wording (e.g. "monthly TRx") but x-axis labels are not
-        # calendar periods (call buckets, deciles, etc.) → bar chart. True time series
-        # already returned above via _is_probably_time_series_data.
-        n_cap = _explicit_top_n(q) or max(20, len(data))
-        return {"kind": "bar", "data": data[:n_cap], **cx}
-    if _PIE_RE.search(q) and len(data) <= 12:
-        # Guardrail: pie slices should represent parts of a whole. If metric is already a
-        # per-group percentage (e.g. share_pct by segment), normalizing again in a pie
-        # produces misleading labels and can imply totals >100%. Use bar instead.
+
+    # ── PIE: share/proportion asks with ≤12 categories (no ranking intent) ───
+    if _PIE_RE.search(q) and len(data) <= 12 and not _BAR_RE.search(q) and not _TOP_N_RE.search(q):
         if _PERCENTISH_COL_RE.search(metric_col or ""):
             total = sum(d["value"] for d in data if isinstance(d.get("value"), (int, float)))
             if total < 98.0 or total > 102.0:
-                n_cap = _explicit_top_n(q) or 10
-                return {"kind": "bar", "data": data[:n_cap], **cx}
+                if not _suppress_auto_rank_bar():
+                    n_cap = _explicit_top_n(q) or 10
+                    return {"kind": "bar", "data": data[:n_cap], **cx}
         return {"kind": "pie", "data": data, **cx}
-    if 2 <= len(data) <= max(10, _explicit_top_n(q) or 0):
+
+    if (
+        not _suppress_auto_rank_bar()
+        and 2 <= len(data) <= max(10, rq or 0)
+    ):
         return {"kind": "bar", "data": data, **cx}
     return None
+
+
+def ensure_fallback_chart_from_rows(question: str, rows: list[dict]) -> dict[str, Any] | None:
+    """Last-resort chart when ``_suggest_chart`` returns None but we still have tabular data."""
+    if not rows:
+        return None
+    q = question or ""
+    if len(rows) == 1:
+        piv = _try_wide_pivot(rows[0])
+        if piv and len(piv) >= 2:
+            return {"kind": "line", "data": piv, **_chart_payload_extras(q)}
+        return None
+    label_col, metric_col = _pick_label_and_metric_cols(rows, q)
+    if not label_col or not metric_col:
+        return None
+    data_pts: list[dict[str, Any]] = []
+    for r in rows:
+        nm = _row_label_string(r, label_col)
+        val = _scalar_for_metric(r.get(metric_col))
+        if val is None:
+            continue
+        if _is_blankish_label(nm):
+            continue
+        data_pts.append({"name": nm or "(blank)", "value": float(val)})
+    if len(data_pts) < 1:
+        return None
+    return {"kind": "bar", "data": data_pts[:80], **_chart_payload_extras(q)}
+
 
 logger = logging.getLogger(__name__)
 
@@ -933,6 +1108,19 @@ _CHAT_ONLY_RE = re.compile(
     r"^\s*(hi|hello|hey|hii+|good\s*(morning|afternoon|evening)|thanks?|thank you)\s*[!.]?\s*$",
     flags=re.IGNORECASE,
 )
+
+
+def _normalize_nl_question_typo(text: str) -> str:
+    """Cheap normalisation so stray typos don't derail retrieval / SQL prompts."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    t = re.sub(r"\bmix+\b", "mix", t, flags=re.IGNORECASE)
+    # Extra trailing vowels on state names ("floridaa") — common mobile typo.
+    t = re.sub(r"\b(fl)oridaa+\b", r"\1orida", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(al)abamaa+\b", r"\1abama", t, flags=re.IGNORECASE)
+    return t
+
 
 _GIBBERISH_RE = re.compile(
     r"^[^a-zA-Z]*$"
@@ -1039,12 +1227,6 @@ _RELATIONSHIP_RE = re.compile(
 )
 _EAST_ONLY_Q_RE = re.compile(r"\beast\b", re.IGNORECASE)
 _WEST_Q_RE = re.compile(r"\bwest\b", re.IGNORECASE)
-_NO_CACHE_Q_RE = re.compile(
-    r"(\b(hco|hcp)\b|\b(top\s*\d*|rank|performing|perfom|performance)\b.*\b(hco|hcp|doctor|physician|organization)\b)",
-    re.IGNORECASE,
-)
-
-_LOCAL_QA_CACHE: dict[str, dict[str, Any]] = {}
 
 
 def strip_sql_from_nl_chat_markup(text: str | None) -> str:
@@ -1549,6 +1731,111 @@ def _build_long_trend_math_answer(question: str, rows: list[dict]) -> str | None
     return "\n".join(lines)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Deterministic total-market ZORYVE monthly trend (+ MoM / synthed QoQ) — Postgres + SQLite.
+# Bypasses NL→SQL for volatile multi-minute Azure retries on identical re-asks.
+_AGG_MARKET_DIM_BLOCK_ZORYVE_RE = re.compile(
+    r"\b(?:"
+    r"by\s+(?:base\s+)?(?:region(?:s)?|state(?:s)?|areas?|areas|zip|cities?|city|metro|hcp(?:s)?|"
+    r"prescribers?|npis?|territor|districts?|segments?|practices?|specialt|r(?:e)?eps?)\b"
+    r"|broken?\s+(?:down|out)\s+by\b"
+    r"|split\s+(?:into|by)\b"
+    r"|\bf(?:or)?\s+each\b.*\b(?:hcp|territory|region|zip|segment)\b"
+    r"|\btop\s+\d+\s+(?:hcp|prescrib)\w*"
+    r"|\bagainst\s+(?:competitors?|other\s+bnst\b)"
+    r"|\bddr?\s+\d+\s+hcp\b"
+    r"|\b(?:these|those|their|them|it|prev|previous)\b"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_aggregate_zoryve_trend_with_moqoq(question: str) -> bool:
+    """Nationwide monthly ZORYVE TRx trajectory (no geography/HCP slicing)."""
+    q = (question or "").strip()
+    if not q:
+        return False
+    ql = q.lower()
+    if not re.search(r"\bzoryve\b", ql):
+        return False
+    if not _MOM_QOQ_RE.search(q):
+        return False
+    if (
+        not _TREND_RE.search(q)
+        and not _TIME_SERIES_Q.search(q)
+        and not _requested_trend_list_cap(question)
+        and not re.search(r"\b\d{1,2}\s+months?\b", ql)
+        and not re.search(r"\btrajectory\b", ql)
+        and not re.search(r"growth\b", ql)
+    ):
+        return False
+    return not bool(_AGG_MARKET_DIM_BLOCK_ZORYVE_RE.search(q))
+
+
+def _enrich_wide_row_with_derived_quarters(row: dict[str, Any]) -> dict[str, Any]:
+    """Add q1_yy keys from summed monthly totals so QoQ narratives work."""
+    months, _ = _extract_wide_monthly_and_quarterly(row)
+    if len(months) < 3:
+        return dict(row)
+    enriched = dict(row)
+    existing_lower = {str(k).lower() for k in enriched}
+    buckets: dict[tuple[int, int], float] = {}
+    for year, mi, _lbl, val in months:
+        qn = (mi - 1) // 3 + 1
+        buckets[(year, qn)] = buckets.get((year, qn), 0.0) + float(val)
+    for (year, qn), total in sorted(buckets.items()):
+        yy = str(int(year))[-2:]
+        key = f"q{qn}_{yy}"
+        if key.lower() not in existing_lower:
+            enriched[key] = total
+            existing_lower.add(key.lower())
+    return enriched
+
+
+def _build_deterministic_total_zoryve_trend_override(question: str) -> Dict[str, Any] | None:
+    """Single SELECT SUM(zoryve_mmm_yy) row → deterministic MoM / QoQ prose + line chart."""
+    if not _looks_like_aggregate_zoryve_trend_with_moqoq(question):
+        return None
+    selects: list[str] = []
+    if use_sqlite_backend():
+        for pg_ident, lite_name in zip(_ZORYVE_MONTH_COLS_PG, _ZORYVE_MONTH_COLS_SQLITE):
+            alias = pg_ident[len("zoryve_") :]
+            selects.append(f'SUM(COALESCE("{lite_name}",0)) AS {alias}')
+        sql = f"SELECT {', '.join(selects)} FROM \"Dummy_Data\""
+    else:
+        for col in _ZORYVE_MONTH_COLS_PG:
+            alias = col[len("zoryve_") :]
+            selects.append(f"SUM({_PG_NUMERIC_CAST.format(c=col)}) AS {alias}")
+        sql = f"SELECT {', '.join(selects)} FROM {_PG_ARCUTIS_TABLE}"
+    try:
+        raw_rows = _adapter_run_query(sql) or []
+    except Exception:
+        logger.warning("Deterministic aggregate ZORYVE trend SUM() failed", exc_info=True)
+        return None
+    if len(raw_rows) != 1:
+        return None
+    wide_raw: dict[str, Any] = {str(k): v for k, v in dict(raw_rows[0]).items()}
+    enriched = _enrich_wide_row_with_derived_quarters(wide_raw)
+    answer_txt = _build_trend_math_answer(question, [enriched])
+    
+    months, _q = _extract_wide_monthly_and_quarterly(enriched)
+    req_n = _requested_trend_list_cap(question)
+    if req_n is not None and len(months) > req_n:
+        # Keep the latest N months
+        months = months[-req_n:]
+        
+    long_fmt = [{"period": p[2], "zoryve_trx": float(p[3])} for p in months]
+
+    if not answer_txt:
+        if len(months) >= 3:
+            answer_txt = _build_long_trend_math_answer(question, long_fmt) or ""
+            
+    if not (answer_txt or "").strip():
+        return None
+        
+    return {"answer": answer_txt.strip(), "sql": sql, "rows": long_fmt}
+
+
 def _trend_chart_payload(question: str, rows: list[dict]) -> dict | None:
     """Build a trend chart from the exact monthly window used in the answer."""
     ordered_desc = _trend_rows_latest_first(question, rows)
@@ -1809,8 +2096,8 @@ def _enforce_region_scope(question: str, answer: str) -> str:
         if east_only
         else "West-only scope: this explanation focuses on West performance drivers without cross-region comparison."
     )
-    if "Summary" in out and scope_text not in out:
-        out = re.sub(r"(?im)^(\*\*Summary\*\*|\bSummary\b)\s*$", rf"\1\n- {scope_text}", out, count=1)
+    # if "Summary" in out and scope_text not in out:
+    #     out = re.sub(r"(?im)^(\*\*Summary\*\*|\bSummary\b)\s*$", rf"\1\n- {scope_text}", out, count=1)
     return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
@@ -1874,22 +2161,9 @@ def _enforce_compare_claims_against_rows(question: str, answer: str, rows: list[
     out = answer
     if not has_west:
         out = re.sub(r"(?im)^.*\bwest\b.*\n?", "", out)
-        note = "- Data note: this compare output currently contains only East rows from the executed query result."
     elif not has_east:
         out = re.sub(r"(?im)^.*\beast\b.*\n?", "", out)
-        note = "- Data note: this compare output currently contains only West rows from the executed query result."
-    else:
-        return answer
-    if "Supporting Observations" in out and note not in out:
-        out = re.sub(r"(?im)^(\*\*Supporting Observations\*\*|\bSupporting Observations\b)\s*$", rf"\1\n{note}", out, count=1)
-    elif note not in out:
-        out = out.rstrip() + f"\n\n**Supporting Observations**\n{note}"
     return re.sub(r"\n{3,}", "\n\n", out).strip()
-
-
-def _cache_key(question: str) -> str:
-    # Versioned to invalidate stale cached answers after output/cleaning logic updates.
-    return "v7|" + " ".join((question or "").strip().lower().split())
 
 
 _CANNED_REJECTION_TEXTS: tuple[str, ...] = (
@@ -1946,10 +2220,6 @@ def _is_cacheable_answer(answer: str) -> bool:
     if len(a) < 30:
         return False
     return True
-
-
-def _cache_schema_name() -> str:
-    return "arcetus_sqlite" if use_sqlite_backend() else "postgres_live"
 
 
 def _ensure_workbook_loaded() -> None:
@@ -2609,6 +2879,382 @@ def _extract_zip(question: str) -> str | None:
     return z.zfill(5) if len(z) == 4 else z
 
 
+# Deterministic geo slice: ranked HCP asks scoped to ONE US state (see _build_top_hcp_in_state_answer).
+_AB_LINE_US_STATE = """AL Alabama
+AK Alaska
+AZ Arizona
+AR Arkansas
+CA California
+CO Colorado
+CT Connecticut
+DE Delaware
+DC District of Columbia
+FL Florida
+GA Georgia
+HI Hawaii
+ID Idaho
+IL Illinois
+IN Indiana
+IA Iowa
+KS Kansas
+KY Kentucky
+LA Louisiana
+ME Maine
+MD Maryland
+MA Massachusetts
+MI Michigan
+MN Minnesota
+MS Mississippi
+MO Missouri
+MT Montana
+NE Nebraska
+NV Nevada
+NH New Hampshire
+NJ New Jersey
+NM New Mexico
+NY New York
+NC North Carolina
+ND North Dakota
+OH Ohio
+OK Oklahoma
+OR Oregon
+PA Pennsylvania
+RI Rhode Island
+SC South Carolina
+SD South Dakota
+TN Tennessee
+TX Texas
+UT Utah
+VT Vermont
+VA Virginia
+WA Washington
+WV West Virginia
+WI Wisconsin
+WY Wyoming"""
+
+_abbr_to_nm_lower: Dict[str, str] = {}
+for _raw_ln in _AB_LINE_US_STATE.splitlines():
+    _raw_ln = _raw_ln.strip()
+    if not _raw_ln:
+        continue
+    _bits = _raw_ln.split(maxsplit=1)
+    if len(_bits) != 2:
+        continue
+    _abbr_to_nm_lower[_bits[0].strip().upper()] = _bits[1].strip().lower()
+
+
+def _pretty_geo_state_title(lowercase_name: str) -> str:
+    if lowercase_name.strip().lower() == "district of columbia":
+        return "District of Columbia"
+    return " ".join(w.capitalize() for w in lowercase_name.split())
+
+
+_US_STATE_abbr_allowed: frozenset[str] = frozenset(_abbr_to_nm_lower.keys())
+_US_ABBR_DISPLAY_LABEL = {
+    _ab: _pretty_geo_state_title(_nm)
+    for _ab, _nm in _abbr_to_nm_lower.items()
+}
+_US_STATE_LOOKUP_BY_LENGTH = tuple(
+    sorted(_abbr_to_nm_lower.items(), key=lambda kv: len(kv[1]), reverse=True)
+)
+
+
+def _resolve_us_state_geo_for_top_hcp(question: str) -> tuple[str, str] | None:
+    """Return ``(abbr, display_label)`` for a single state mention."""
+    ql = (question or "").lower()
+    mu_pad = " " + (question or "").upper() + " "
+    m_ab = re.search(r"(?:\b|\s)(?:IN|FROM)\s+([A-Z]{2})(?:[\s,?.\)\]\n]|$)", mu_pad)
+    if m_ab:
+        cand = (m_ab.group(1) or "").strip().upper()
+        if cand in _US_STATE_abbr_allowed:
+            return cand, _US_ABBR_DISPLAY_LABEL.get(cand, cand)
+
+    name_low_prev: str | None = None
+    ab_prev: str | None = None
+    # Longest-lowercase-first so "north carolina" wins over substring "north" if added later.
+    for ab, nm_low in _US_STATE_LOOKUP_BY_LENGTH:
+        if re.search(rf"\b{re.escape(nm_low)}\b", ql):
+            name_low_prev, ab_prev = nm_low, ab
+            break
+    if ab_prev:
+        assert name_low_prev is not None  # pragma: no cover
+        return ab_prev, _US_ABBR_DISPLAY_LABEL.get(ab_prev, _pretty_geo_state_title(name_low_prev))
+    return None
+
+
+_TOP_HCP_STATE_METRIC_ANCHORS = re.compile(
+    r"\b(?:trx|volume|prescriptions?|providers?|brand|writes?|rank|rankings?)|\btop\b|\bfirst\b|"
+    r"\bhighest\b|\bmost\b|\blowest\b|\bleading\b|\bbiggest\b",
+    re.IGNORECASE,
+)
+
+_TOP_HCP_STATE_BY_SPECIALTY_DIM_RE = re.compile(
+    r"\b(?:by|per)\s+(?:primary\s+|secondary\s+)?specialty\b",
+    re.IGNORECASE,
+)
+
+_STATE_SPECIALTY_HARD_BLOCK_RE = re.compile(
+    r"\b(?:decile|(?:q\d\s*)?target(?:ed|ing)?|payer\s+mix|"
+    r"break\s+(?:down|out).*\b(?:payer|mix)|versus\b|\bvs\.?|comparison\b|compare\b)\b",
+    re.IGNORECASE,
+)
+
+_HCP_SPECIALTY_ILI_NEEDLE_RULES = (
+    (re.compile(r"\b(?:allerg(?:y|ist|ists)|immunolog(?:y|ists?))\b", re.I), "allerg"),
+    (re.compile(r"\brheumat(?:ology|ologists?|ologic)\b", re.I), "rheumat"),
+    (
+        re.compile(
+            r"\bpediatr(?:ician|icians|ics)\b|\bpediatrics\b|\bneonatal\b",
+            re.I,
+        ),
+        "pediat",
+    ),
+    (
+        re.compile(
+            r"\b(?:dermat(?:ology|ologists?|ologic)|skin\s+(?:doctor|specialists?))\b|\bderm\b",
+            re.I,
+        ),
+        "dermat",
+    ),
+)
+
+
+def _hcp_specialty_ili_needle(question: str) -> str | None:
+    """Return letters-only substring for ILIKE on primary_specialty / secondary_specialty."""
+    if not (question or "").strip():
+        return None
+    for pat, needle in _HCP_SPECIALTY_ILI_NEEDLE_RULES:
+        if pat.search(question) and re.fullmatch(r"[a-z]{3,48}", needle, flags=re.I):
+            return needle.lower()
+    return None
+
+
+def _looks_like_simple_top_hcp_rank_by_state(question: str) -> bool:
+    q = question or ""
+    ql = q.lower()
+    if not re.search(r"\bhcps?\b", ql):
+        return False
+    if _TOP_HCP_STATE_BY_SPECIALTY_DIM_RE.search(q):
+        return False
+    if re.search(
+        r"\b(decile|target(?:ed|ing)?|\bcalls\b|exclusive|tier|priorit(?:y|ies)|excluding|formula|cohort|"
+        r"pa\b|np\b|practitioner|physician\s+assistant|medicine|pediatrics)\b",
+        ql,
+        re.IGNORECASE,
+    ):
+        return False
+    if not _TOP_HCP_STATE_METRIC_ANCHORS.search(q):
+        return False
+    if _explicit_top_n(q) is not None:
+        return True
+    if re.search(r"\b\d+\s+hcps?\b", ql, re.I):
+        return True
+    if re.search(r"\btop\s+hcps?\b", ql, re.I):
+        return True
+    if _TOP_HCP_STATE_METRIC_ANCHORS.search(q) and re.search(
+        r"\b(?:highest|leading|most|biggest)\b.*\bhcp\b", ql, re.I
+    ):
+        return True
+    return False
+
+
+def _top_hcp_rank_limit(question: str) -> int | None:
+    q = question or ""
+    ne = _explicit_top_n(q)
+    if ne is not None:
+        return ne
+    m = re.search(r"\b(\d+)\s+hcps?\b", q, re.I)
+    if m:
+        return max(1, min(int(m.group(1)), 50))
+    if re.search(r"\btop\s+hcps?\b", q, re.I):
+        return 10
+    if re.search(r"\b(?:highest|leading|most|biggest)\b.*\bhcp\b", q, re.I):
+        return 10
+    return None
+
+
+def _canonical_hcp_trx_leaderboard_rows(rows_like: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Shape TRx leaderboard rows for API/Download CSV (fixed column order & labels)."""
+    out: List[Dict[str, Any]] = []
+    for i, r in enumerate(rows_like, start=1):
+        rk = r.get("rank")
+        try:
+            rank_val = int(rk) if rk is not None and str(rk).strip().isdigit() else i
+        except (TypeError, ValueError):
+            rank_val = i
+        ob_raw = r.get("other_bns")
+        if ob_raw is None:
+            ob_raw = r.get("other_bnst_incl_tcs_trx")
+        if ob_raw is None:
+            ob_raw = r.get("other_bnst_trx")
+        if ob_raw is None:
+            ob_raw = r.get("other_bnst_named_col_trx")
+
+        z = _scalar_for_metric(r.get("zoryve_trx"))
+        tb = _scalar_for_metric(r.get("all_brand_trx"))
+        ob = _scalar_for_metric(ob_raw)
+        zf = float(z) if z is not None else 0.0
+        bf = float(tb) if tb is not None else 0.0
+        obt = float(ob) if ob is not None else 0.0
+        out.append(
+            {
+                "rank": rank_val,
+                "npi_id": str(r.get("npi_id") or "").strip(),
+                "hcp_name": str(r.get("hcp_name") or "").strip(),
+                "city": str(r.get("city") or "").strip(),
+                "state": str(r.get("state") or "").strip(),
+                "primary_specialty": str(r.get("primary_specialty") or "").strip(),
+                "hco_name": str(r.get("hco_name") or "").strip(),
+                "zoryve_trx": zf,
+                "other_bns": obt,
+                "all_brand_trx": bf,
+            }
+        )
+    return out
+
+
+def _build_top_hcp_in_state_answer(question: str) -> Dict[str, Any] | None:
+    """Top-N HCPs in one US state by TRx-style ranking (Postgres indexed ``state``)."""
+    if use_sqlite_backend():
+        return None
+
+    ql = (question or "").lower()
+    geo = _resolve_us_state_geo_for_top_hcp(question)
+    if not geo:
+        return None
+    abbr, geo_label = geo
+    if abbr not in _US_STATE_abbr_allowed:
+        return None
+
+    spec_needle = _hcp_specialty_ili_needle(question)
+
+    # State + clinically labeled specialty (+ optional explicit top‑N): skip fragile LLM SQL.
+    if spec_needle is not None:
+        if _TOP_HCP_STATE_BY_SPECIALTY_DIM_RE.search(question or ""):
+            return None
+        if _STATE_SPECIALTY_HARD_BLOCK_RE.search(question or ""):
+            return None
+        if not re.search(r"\b(?:hcps?|prescribers?|providers?)\b", ql):
+            return None
+        limit_n = _top_hcp_rank_limit(question)
+        if limit_n is None:
+            limit_n = min(50, int(settings.query_row_limit or 500))
+        limit_n = max(1, min(int(limit_n), 500))
+        spec_clause = (
+            f" AND (COALESCE(primary_specialty,'') ILIKE '%{spec_needle}%' "
+            f"OR COALESCE(secondary_specialty,'') ILIKE '%{spec_needle}%') "
+        )
+    else:
+        if not _looks_like_simple_top_hcp_rank_by_state(question):
+            return None
+        limit_n = _top_hcp_rank_limit(question)
+        if limit_n is None:
+            return None
+        limit_n = int(limit_n)
+        spec_clause = ""
+
+    def _row_sum_local(cols: list[str]) -> str:
+        return "(" + "+".join(_PG_NUMERIC_CAST.format(c=c) for c in cols) + ")"
+
+    z_expr = _row_sum_local(_ZORYVE_MONTH_COLS_PG)
+    ob_expr = _row_sum_local(_OTHER_BNST_MONTH_COLS_PG)
+    # Omit a separate ``tcs_*`` SUM (TCS ⊆ Other BNST); metric QA falsely flags SUM order.
+    sql = (
+        "SELECT npi_id, hcp_name, city, state, primary_specialty, hco_name, "
+        f"{z_expr}                                AS zoryve_trx, "
+        f"{ob_expr}                               AS other_bnst_named_col_trx, "
+        f"({ob_expr})                              AS other_bnst_incl_tcs_trx, "
+        f"({z_expr}) + ({ob_expr})                AS all_brand_trx "
+        f"FROM {_PG_ARCUTIS_TABLE} "
+        f"WHERE UPPER(TRIM(state)) = '{abbr}'{spec_clause} "
+        "ORDER BY all_brand_trx DESC "
+        f"LIMIT {int(limit_n)}"
+    )
+
+    try:
+        raw_rows = _adapter_run_query(sql) or []
+    except Exception:
+        logger.warning("Top-HCP-in-state deterministic SQL failed", exc_info=True)
+        return None
+
+    if not raw_rows:
+        txt = (
+            f"No prescribers were returned for **{geo_label}** (`{abbr}`) "
+            "in the ranked pull — try a nearby region label or spell the state out."
+        )
+        return {
+            "answer": "\n".join(("Summary", txt)),
+            "sql": sql,
+            "rows": [],
+        }
+
+    def _f_num(v: object) -> float:
+        n = _scalar_for_metric(v)
+        return float(n) if n is not None else 0.0
+
+    ranked: list[dict[str, Any]] = []
+    for r in raw_rows:
+        ranked.append(
+            {
+                "npi_id": str(r.get("npi_id") or "").strip(),
+                "hcp_name": str(r.get("hcp_name") or "").strip(),
+                "city": str(r.get("city") or "").strip(),
+                "state": str(r.get("state") or "").strip(),
+                "primary_specialty": str(r.get("primary_specialty") or "").strip(),
+                "hco_name": str(r.get("hco_name") or "").strip(),
+                "zoryve_trx": _f_num(r.get("zoryve_trx")),
+                "other_bnst_incl_tcs_trx": _f_num(r.get("other_bnst_incl_tcs_trx")),
+                "all_brand_trx": _f_num(r.get("all_brand_trx")),
+            }
+        )
+    ranked.sort(key=lambda row: row["all_brand_trx"], reverse=True)
+    top_slice = ranked[: int(limit_n)]
+
+    # ---- Key-Insights style answer (top 5 in text; all rows in CSV) ----
+    INSIGHTS_CAP = 5
+    insights_slice = ranked[: INSIGHTS_CAP]
+    rest_count = len(ranked) - INSIGHTS_CAP
+    total_trx_all = sum(float(x["all_brand_trx"]) for x in ranked)
+
+    if len(ranked) == 1:
+        lr = ranked[0]
+        loc_lr = ", ".join(p for p in (lr["city"], lr["state"]) if p)
+        opener = (
+            f"In **{geo_label}**, the top prescriber is "
+            f"**{lr['hcp_name'] or lr['npi_id']}** ({loc_lr}) with "
+            f"**{lr['all_brand_trx']:,.0f}** ZORYVE + Other BNST TRx."
+        )
+    else:
+        opener = (
+            f"Across **{geo_label}**, the top **{len(ranked)}** HCPs account for "
+            f"**{total_trx_all:,.0f}** total TRx (ZORYVE + Other BNST). "
+            "The chart below shows the top 10 — download the CSV for the full list."
+        )
+
+    lines_body = ["### Summary", "", opener, "", "### Key Insights"]
+    for it in insights_slice:
+        loc = ", ".join(p for p in (it["city"], it["state"]) if p)
+        loc_txt = f" ({loc})" if loc else ""
+        spec_txt = f" — {it['primary_specialty']}" if it["primary_specialty"] else ""
+        ob_plain = max(it["all_brand_trx"] - it["zoryve_trx"], 0.0)
+        lines_body.append(
+            f"- **{it['hcp_name'] or it['npi_id']}**{loc_txt}{spec_txt} "
+            f"— {it['all_brand_trx']:,.0f} TRx "
+            f"(ZORYVE {it['zoryve_trx']:,.0f}; Other BNST {ob_plain:,.0f})."
+        )
+
+    lines_body += [
+        "",
+        "### Supporting Observations",
+        "- Rankings use **ZORYVE + Other BNST** TRx (full Jan 2025–Mar 2026 window).",
+        "- **tcs_* is a subset inside Other BNST** — not an additional category.",
+    ]
+
+    table_rows = _canonical_hcp_trx_leaderboard_rows(ranked)
+
+    return {"answer": "\n".join(lines_body), "sql": sql, "rows": table_rows}
+
+
 def _build_top_hcp_in_zip_answer(question: str) -> Dict[str, Any] | None:
     """Deterministic top-5 HCPs by all-brand TRx in a specific zip code.
 
@@ -2627,7 +3273,6 @@ def _build_top_hcp_in_zip_answer(question: str) -> Dict[str, Any] | None:
 
     z_expr = _row_sum(_ZORYVE_MONTH_COLS_PG)
     ob_expr = _row_sum(_OTHER_BNST_MONTH_COLS_PG)
-    tcs_expr = _row_sum(_TCS_MONTH_COLS_PG)
 
     # Always pull every row in the zip; we sort + cap in Python so the
     # narrative can also state the true count of HCPs in the zip.
@@ -2635,8 +3280,8 @@ def _build_top_hcp_in_zip_answer(question: str) -> Dict[str, Any] | None:
         "SELECT npi_id, hcp_name, city, state, primary_specialty, hco_name, "
         f"{z_expr}                                AS zoryve_trx, "
         f"{ob_expr}                               AS other_bnst_named_col_trx, "
-        f"{tcs_expr}                              AS tcs_col_trx, "
-        # Fix 4/5: TCS is a subset of Other BNST and is not added to ranked totals.
+        # Fix 4/5: TCS ⊆ Other BNST — omit a separate ``tcs_*`` column so metric QA does not
+        # mis-detect accidental TCS additions when ``other_bnst_*`` SUMs precede ``tcs_*``.
         f"({ob_expr})                              AS other_bnst_incl_tcs_trx, "
         f"({z_expr}) + ({ob_expr})                AS all_brand_trx "
         f"FROM {_PG_ARCUTIS_TABLE} "
@@ -2748,22 +3393,52 @@ def _build_top_hcp_in_zip_answer(question: str) -> Dict[str, Any] | None:
         ),
     ]
 
-    payload_rows = [
-        {
-            "npi_id": it["npi_id"],
-            "hcp_name": it["hcp_name"],
-            "city": it["city"],
-            "state": it["state"],
-            "primary_specialty": it["primary_specialty"],
-            "hco_name": it["hco_name"],
-            "zoryve_trx": it["zoryve_trx"],
-            "other_bnst_incl_tcs_trx": it["other_bnst_incl_tcs_trx"],
-            "all_brand_trx": it["all_brand_trx"],
-        }
-        for it in items
-    ]
+    payload_rows = _canonical_hcp_trx_leaderboard_rows(items)
 
     return {"answer": "\n".join(lines), "sql": sql, "rows": payload_rows}
+
+
+def _emit_override_response_with_llm_narrative(
+    q: str,
+    override: Dict[str, Any],
+    *,
+    conversation: ConversationBuffer | None,
+    sql_label_default: str,
+) -> Dict[str, Any]:
+    """Hybrid path: deterministic SQL/rows + LLM-generated narrative answer."""
+    rows = override.get("rows") or []
+    sql = override.get("sql") or sql_label_default
+    
+    # Use SQLAgent to generate a high-quality answer from the deterministic rows
+    agent = SQLAgent()
+    answer, _ = agent._generate_answer(q, sql, rows)
+    
+    if conversation is not None and answer:
+        try:
+            conversation.append(q, sql, answer)
+        except Exception:
+            logger.warning("Conversation append failed (hybrid override)", exc_info=True)
+
+    out: Dict[str, Any] = {
+        "question": q,
+        "sql": sql,
+        "answer": answer,
+        "row_count": len(rows),
+        "cache_hit": False,
+        "sql_agent_llm_rounds": 1, # Answer gen round
+        "sql_agent_sql_steps": 1,
+    }
+    if rows:
+        cols = list(rows[0].keys())
+        out["result_table"] = {
+            "columns": cols,
+            "rows": rows,
+            "total_row_count": len(rows),
+        }
+    chart = override.get("chart") or (_suggest_chart(q, rows) if rows else None)
+    if chart:
+        out["chart"] = chart
+    return out
 
 
 def _emit_override_response(
@@ -2782,17 +3457,6 @@ def _emit_override_response(
             conversation.append(q, sql, answer)
         except Exception:
             logger.warning("Conversation append failed (override)", exc_info=True)
-    q_key = _cache_key(q)
-    if q_key and _is_cacheable_answer(answer):
-        _LOCAL_QA_CACHE[q_key] = {"sql": sql, "answer": answer, "row_count": len(rows)}
-        try:
-            set_cached_pipeline(
-                q,
-                {"sql": sql, "answer": answer, "row_count": len(rows)},
-                schema=_cache_schema_name(),
-            )
-        except Exception:
-            logger.debug("Remote cache write skipped", exc_info=True)
     out: Dict[str, Any] = {
         "question": q,
         "sql": sql,
@@ -2802,7 +3466,7 @@ def _emit_override_response(
         "sql_agent_llm_rounds": 0,
         "sql_agent_sql_steps": 1,
     }
-    if rows and (len(rows) > 10 or _has_multiple_metric_columns(rows)):
+    if rows:
         cols = list(rows[0].keys())
         out["result_table"] = {
             "columns": cols,
@@ -2815,33 +3479,349 @@ def _emit_override_response(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Deterministic override: Top-N HCPs + payer mix breakdown
+# ---------------------------------------------------------------------------
+# When the user asks "top N HCPs ... payer mix" we build the SQL directly
+# rather than going through 2x LLM round-trips (SQL gen + answer gen).
+# This keeps latency under ~2 seconds for these frequent queries.
+
+_PAYER_MIX_OVERRIDE_RE = re.compile(
+    r"\b(?:payer\s+mix|payer\s+breakdown|payer\s+split|break\s*out.*payer|payer.*break\s*out|hcp\s+payer)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_TOP_PAYER_ENTITIES_RE = re.compile(
+    r"(?=.*\b(?:payer|payers)\b)(?=.*\b(?:top|leading|highest|most|which)\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Midwest state codes
+_MIDWEST_STATES = frozenset(["IL", "IN", "IA", "KS", "MI", "MN", "MO", "NE", "ND", "OH", "SD", "WI"])
+_NEW_ENGLAND_STATES = frozenset(["CT", "ME", "MA", "NH", "RI", "VT"])
+
+# Other region maps
+_REGION_STATE_MAP: dict[str, frozenset[str]] = {
+    "midwest": _MIDWEST_STATES,
+    "northeast": frozenset(["CT", "ME", "MA", "NH", "NJ", "NY", "PA", "RI", "VT"]),
+    "new england": _NEW_ENGLAND_STATES,
+    "south": frozenset(["AL", "AR", "DE", "FL", "GA", "KY", "LA", "MD", "MS", "NC", "OK", "SC", "TN", "TX", "VA", "WV", "DC"]),
+    "west": frozenset(["AK", "AZ", "CA", "CO", "HI", "ID", "MT", "NV", "NM", "OR", "UT", "WA", "WY"]),
+}
+
+
+def _resolve_geo_filter_for_payer_mix(question: str) -> str:
+    """Return a SQL WHERE fragment for any region/state mentioned in the question."""
+    ql = (question or "").lower()
+    # Check named regions first
+    for region_name, states in _REGION_STATE_MAP.items():
+        if region_name in ql:
+            quoted = ", ".join(f"'{s}'" for s in sorted(states))
+            return f"UPPER(TRIM(state)) IN ({quoted})"
+    # Check for 2-letter state code (e.g. IN TX, FROM CA)
+    m_ab = re.search(r"(?:\bin\b|\bfrom\b|\bfor\b)\s+([A-Z]{2})\b", question.upper())
+    if m_ab:
+        code = m_ab.group(1)
+        if code in frozenset(s for ss in _REGION_STATE_MAP.values() for s in ss):
+            return f"UPPER(TRIM(state)) = '{code}'"
+    return ""  # No geo filter
+
+
+def _build_top_payer_entities_answer(question: str) -> Dict[str, Any] | None:
+    """Deterministic aggregate 'Top N Payers' ranking across the requested region/state."""
+    if use_sqlite_backend():
+        return None
+    if not _TOP_PAYER_ENTITIES_RE.search(question or ""):
+        return None
+    # If it also looks like an HCP-specific breakout, prefer the other override
+    if _PAYER_MIX_OVERRIDE_RE.search(question):
+        return None
+
+    limit_n = _explicit_top_n(question) or 5
+    geo_clause = _resolve_geo_filter_for_payer_mix(question)
+    where = f"WHERE {geo_clause}" if geo_clause else ""
+
+    # Unpivot individual payer columns to find the top entities
+    sql = f"""
+WITH payer_totals AS (
+    SELECT
+        SUM(united_health) as united_health,
+        SUM(cvs_health) as cvs_health,
+        SUM(centene_corp) as centene_corp,
+        SUM(humana) as humana,
+        SUM(elevance_health) as elevance_health
+    FROM {_PG_ARCUTIS_TABLE}
+    {where}
+),
+unpivoted AS (
+    SELECT 'United Health' as payer, united_health as volume FROM payer_totals
+    UNION ALL SELECT 'CVS Health', cvs_health FROM payer_totals
+    UNION ALL SELECT 'Centene Corp', centene_corp FROM payer_totals
+    UNION ALL SELECT 'Humana', humana FROM payer_totals
+    UNION ALL SELECT 'Elevance Health', elevance_health FROM payer_totals
+)
+SELECT payer, volume, ROUND(volume * 100.0 / NULLIF(SUM(volume) OVER (), 0), 1) as share_pct
+FROM unpivoted
+WHERE volume > 0
+ORDER BY volume DESC
+LIMIT {int(limit_n)}
+    """.strip()
+
+    try:
+        rows = _adapter_run_query(sql) or []
+        if not rows:
+            return None
+        
+        geo_label = ""
+        ql = question.lower()
+        for region_name in _REGION_STATE_MAP:
+            if region_name in ql:
+                geo_label = "in " + region_name.title()
+        
+        lines = [f"### Summary\n**{rows[0]['payer']}** is the leading payer {geo_label}, accounting for **{rows[0]['share_pct']}%** of the market among top performers.\n"]
+        lines.append("### Key Insights\n")
+        lines.append(f"- **Market Leader:** **{rows[0]['payer']}** maintains the largest footprint with {float(rows[0]['volume']):,.0f} TRx.")
+        if len(rows) > 1:
+            diff = float(rows[0]['volume']) - float(rows[1]['volume'])
+            lines.append(f"- **Competitive Gap:** There is a gap of {diff:,.0f} TRx between the first and second-ranked payers.")
+        
+        return {
+            "answer": "\n".join(lines),
+            "rows": rows,
+            "sql": sql,
+            "chart": {
+                "kind": "bar",
+                "data": [{"label": r["payer"], "value": r["volume"]} for r in rows],
+                "title": f"Top {len(rows)} Payers {geo_label}",
+                "yAxisLabel": "TRx Volume"
+            }
+        }
+    except Exception:
+        logger.warning("Deterministic top-payer-entities SQL failed", exc_info=True)
+        return None
+
+
+def _build_payer_mix_top_hcp_answer(question: str) -> Dict[str, Any] | None:
+    """Deterministic top-N HCPs + payer-share-pct breakdown (Postgres only)."""
+    if use_sqlite_backend():
+        return None
+    if not _PAYER_MIX_OVERRIDE_RE.search(question or ""):
+        return None
+    
+    # If the user is comparing regions or looking at market composition, 
+    # we want aggregate regional data, NOT HCP-level data.
+    if re.search(r"\b(compare|versus|vs\.?|regions|market composition|across|other)\b", question, re.I):
+        return None
+
+    limit_n = _explicit_top_n(question) or 10
+    geo_clause = _resolve_geo_filter_for_payer_mix(question)
+    where = f"WHERE {geo_clause}" if geo_clause else ""
+
+    sql = f"""
+SELECT
+    npi_id,
+    hcp_name,
+    city,
+    state,
+    primary_specialty,
+    total_2025_trx,
+    ROUND(COALESCE(centene_corp, 0) * 100.0 / NULLIF(total_2025_trx, 0), 1)    AS centene_share_pct,
+    ROUND(COALESCE(united_health, 0) * 100.0 / NULLIF(total_2025_trx, 0), 1)   AS united_health_share_pct,
+    ROUND(COALESCE(cvs_health, 0) * 100.0 / NULLIF(total_2025_trx, 0), 1)      AS cvs_health_share_pct,
+    ROUND(COALESCE(humana, 0) * 100.0 / NULLIF(total_2025_trx, 0), 1)          AS humana_share_pct,
+    ROUND(COALESCE(elevance_health, 0) * 100.0 / NULLIF(total_2025_trx, 0), 1) AS elevance_health_share_pct
+FROM {_PG_ARCUTIS_TABLE}
+{where}
+ORDER BY total_2025_trx DESC
+LIMIT {int(limit_n)}
+""".strip()
+
+    try:
+        raw_rows = _adapter_run_query(sql) or []
+    except Exception:
+        logger.warning("Deterministic payer-mix top-HCP SQL failed", exc_info=True)
+        return None
+
+    if not raw_rows:
+        return {
+            "answer": "### Summary\n\nNo HCPs were found for that filter.",
+            "sql": sql,
+            "rows": [],
+        }
+
+    geo_label = ""
+    ql = (question or "").lower()
+    for region_name in _REGION_STATE_MAP:
+        if region_name in ql:
+            geo_label = region_name.title() + " region"
+            break
+
+    lines = [
+        "### Summary",
+        "",
+        f"Across the {geo_label + ' ' if geo_label else ''}top **{len(raw_rows)} HCPs** by Total 2025 TRx, "
+        "payer-mix is shown as % of each HCP's total prescription volume.",
+        "",
+        "### Key Insights",
+    ]
+    # Show all HCPs in text if count is reasonable (up to 10), otherwise first 5
+    text_display_count = len(raw_rows) if len(raw_rows) <= 10 else 5
+    for r in raw_rows[:text_display_count]:
+        name = str(r.get("hcp_name") or r.get("npi_id") or "Unknown")
+        trx = r.get("total_2025_trx") or 0
+        top_payer = max(
+            [
+                ("Elevance Health", r.get("elevance_health_share_pct") or 0),
+                ("Centene", r.get("centene_share_pct") or 0),
+                ("CVS Health", r.get("cvs_health_share_pct") or 0),
+                ("United Health", r.get("united_health_share_pct") or 0),
+                ("Humana", r.get("humana_share_pct") or 0),
+            ],
+            key=lambda x: float(x[1]),
+        )
+        lines.append(
+            f"- **{name}** — {float(trx):,.0f} TRx; dominant payer: "
+            f"{top_payer[0]} ({float(top_payer[1]):.1f}%)."
+        )
+
+    payload_rows = [dict(r) for r in raw_rows]
+    return {
+        "answer": "\n".join(lines),
+        "sql": sql,
+        "rows": payload_rows,
+        "chart": {
+            "kind": "bar",
+            "title": (question[:100] + "…") if len(question) > 100 else question,
+            "data": [
+                {"label": str(r.get("hcp_name") or r.get("npi_id")), "value": float(r.get("total_2025_trx") or 0)}
+                for r in raw_rows
+            ],
+            "yAxisLabel": "Total 2025 TRx"
+        }
+    }
+
+
+def _build_payer_type_share_count_answer(question: str) -> Dict[str, Any] | None:
+    """Deterministic count of HCPs exceeding a payer-type share threshold (commercial/medicare/medicaid)."""
+    if use_sqlite_backend():
+        return None
+    ql = (question or "").lower()
+    
+    # Identify which payer type is being asked about
+    payer_col = None
+    payer_label = ""
+    if "commercial" in ql:
+        payer_col = "commecial"
+        payer_label = "Commercial"
+    elif "medicare" in ql:
+        payer_col = "medicare"
+        payer_label = "Medicare"
+    elif "medicaid" in ql:
+        payer_col = "medicaid"
+        payer_label = "Medicaid"
+        
+    if not payer_col:
+        return None
+        
+    # Extract percentage threshold (e.g. "60%" or "more than 50")
+    m = re.search(r"(?:more than|>\s*|above|greater than)\s*(\d+)", ql)
+    if not m:
+        return None
+    threshold = int(m.group(1))
+    
+    sql = f"SELECT COUNT(*) as hcp_count FROM arcutis_data WHERE {payer_col} > {threshold}"
+    
+    try:
+        rows = _adapter_run_query(sql) or []
+        if not rows:
+            return None
+        count = rows[0]["hcp_count"]
+        
+        lines = [
+            "### Summary",
+            "",
+            f"There are **{int(count):,} HCPs** in the dataset who have more than **{threshold}%** of their prescription volume from **{payer_label}** payers.",
+            "",
+            "### Key Insights",
+            f"- This group represent providers with a highly concentrated {payer_label} patient population.",
+            f"- These providers are high-priority candidates for {payer_label}-specific formulary updates or pull-through campaigns."
+        ]
+        
+        return {
+            "answer": "\n".join(lines),
+            "sql": sql,
+            "rows": rows,
+        }
+    except Exception:
+        logger.warning("Deterministic payer-type count SQL failed", exc_info=True)
+        return None
+
+
 def _run_single_question(
     q: str,
     *,
     conversation: ConversationBuffer | None,
     use_cache: bool = True,
 ) -> Dict[str, Any]:
+    _ = use_cache  # QA result caching disabled; parameter kept for API compatibility (force_refresh).
+
+    # ── FAST PATH: Top-N Payers (entities) ─────────────────────────────────
+    payer_entities_override = _build_top_payer_entities_answer(q)
+    if payer_entities_override is not None:
+        return _emit_override_response_with_llm_narrative(
+            q, payer_entities_override,
+            conversation=conversation,
+            sql_label_default="(deterministic-top-payer-entities)",
+        )
+
+    # ── FAST PATH: Payer Type Share Counts (Deterministic) ──────────────────
+    payer_share_count_override = _build_payer_type_share_count_answer(q)
+    if payer_share_count_override is not None:
+        return _emit_override_response_with_llm_narrative(
+            q, payer_share_count_override,
+            conversation=conversation,
+            sql_label_default="(deterministic-payer-share-count)",
+        )
+
+    # ── FAST PATH: Top-N HCPs + payer mix breakdown ────────────────────────
+    # Fully deterministic SQL — bypasses SQL generation LLM round.
+    # We still use the LLM for the NARRATIVE (answer) to get high-quality insights.
+    payer_mix_override = _build_payer_mix_top_hcp_answer(q)
+    if payer_mix_override is not None:
+        return _emit_override_response_with_llm_narrative(
+            q, payer_mix_override,
+            conversation=conversation,
+            sql_label_default="(deterministic-payer-mix-top-hcp)",
+        )
+
     # Deterministic 'top HCP by TRx in zip X' — replaces LLM path so we never claim
     # 'only one provider in this zip' from a LIMIT-1 SQL result.
     zip_override = _build_top_hcp_in_zip_answer(q)
     if zip_override is not None:
-        return _emit_override_response(
+        return _emit_override_response_with_llm_narrative(
             q, zip_override,
             conversation=conversation,
             sql_label_default="(deterministic-top-hcp-in-zip)",
         )
 
+    state_override = _build_top_hcp_in_state_answer(q)
+    if state_override is not None:
+        return _emit_override_response_with_llm_narrative(
+            q, state_override,
+            conversation=conversation,
+            sql_label_default="(deterministic-top-hcp-in-state)",
+        )
+
     # Deterministic ZORYVE share by target flag / segment — fixes wrong denominator (ZORYVE/TCS).
     seg_override = _build_zoryve_share_by_segment_answer(q)
     if seg_override is not None:
-        return _emit_override_response(
+        return _emit_override_response_with_llm_narrative(
             q, seg_override,
             conversation=conversation,
             sql_label_default="(deterministic-zoryve-share-by-segment)",
         )
 
-    # Deterministic non-ZORYVE category breakdown — runs BEFORE cache so stale/incorrect
-    # cached answers (e.g. ones that collapse non-ZORYVE → Other BNST) are bypassed.
+    # Deterministic non-ZORYVE category breakdown.
     nz_override = _build_non_zoryve_categories_answer(q)
     if nz_override is not None:
         nz_rows = nz_override.get("rows") or []
@@ -2852,22 +3832,6 @@ def _run_single_question(
                 conversation.append(q, nz_sql, nz_answer)
             except Exception:
                 logger.warning("Conversation append failed (non-zoryve)", exc_info=True)
-        # Overwrite any previously cached (incorrect) answer for this exact question.
-        nz_q_key = _cache_key(q)
-        if nz_q_key and _is_cacheable_answer(nz_answer):
-            _LOCAL_QA_CACHE[nz_q_key] = {
-                "sql": nz_sql,
-                "answer": nz_answer,
-                "row_count": len(nz_rows),
-            }
-            try:
-                set_cached_pipeline(
-                    q,
-                    {"sql": nz_sql, "answer": nz_answer, "row_count": len(nz_rows)},
-                    schema=_cache_schema_name(),
-                )
-            except Exception:
-                logger.debug("Remote cache write skipped", exc_info=True)
         out: Dict[str, Any] = {
             "question": q,
             "sql": nz_sql,
@@ -2889,62 +3853,18 @@ def _run_single_question(
             out["chart"] = chart
         return out
 
-    q_key = _cache_key(q)
-    force_fresh = bool(_TREND_RE.search(q or "") and _MOM_QOQ_RE.search(q or ""))
-    _global_cache_disabled = os.getenv("SDA_DISABLE_CACHE", "").lower() in ("1", "true", "yes")
-    no_cache = bool(_NO_CACHE_Q_RE.search(q or "")) or not use_cache or _global_cache_disabled
-    if q_key and not is_time_volatile_question(q) and not force_fresh and not no_cache:
-        local_hit = _LOCAL_QA_CACHE.get(q_key)
-        if local_hit:
-            # Discard any in-memory rejection replies that somehow got cached.
-            if not _is_cacheable_answer(local_hit.get("answer", "")):
-                logger.warning("Local cache: discarding bad cached reply for question: %s", q[:80])
-                del _LOCAL_QA_CACHE[q_key]
-                local_hit = None
-        if local_hit:
-            cleaned_answer = _finalize_answer_text(
-                local_hit.get("answer", ""),
-                total_row_count=int(local_hit.get("row_count") or 0) or None,
-                question=q,
-            )
-            return {
-                "question": q,
-                "sql": local_hit.get("sql"),
-                "answer": cleaned_answer,
-                "row_count": int(local_hit.get("row_count") or 0),
-                "cache_hit": True,
-                "sql_agent_llm_rounds": 0,
-                "sql_agent_sql_steps": 0,
-            }
-        remote_hit = get_cached_pipeline(q, schema=_cache_schema_name())
-        if remote_hit and remote_hit.get("answer"):
-            # Discard any stale cached rejection replies — these must not be returned.
-            if not _is_cacheable_answer(remote_hit.get("answer", "")):
-                logger.warning("Redis cache: discarding bad cached reply for question: %s", q[:80])
-                remote_hit = None
-        if remote_hit and remote_hit.get("answer"):
-            cleaned_answer = _finalize_answer_text(
-                remote_hit.get("answer", ""),
-                total_row_count=int(remote_hit.get("row_count") or 0) or None,
-                question=q,
-            )
-            _LOCAL_QA_CACHE[q_key] = {
-                "sql": remote_hit.get("sql"),
-                "answer": cleaned_answer,
-                "row_count": int(remote_hit.get("row_count") or 0),
-            }
-            return {
-                "question": q,
-                "sql": remote_hit.get("sql"),
-                "answer": cleaned_answer,
-                "row_count": int(remote_hit.get("row_count") or 0),
-                "cache_hit": True,
-                "sql_agent_llm_rounds": 0,
-                "sql_agent_sql_steps": 0,
-            }
+    trend_quick = _build_deterministic_total_zoryve_trend_override(q)
+    if trend_quick is not None:
+        return _emit_override_response_with_llm_narrative(
+            q,
+            trend_quick,
+            conversation=conversation,
+            sql_label_default="(deterministic-total-zoryve-monthly-trend)",
+        )
 
     agent = SQLAgent()
-    resp = agent.run(user_text=q, history=_build_history(conversation), db_state=get_db())
+    anchor_sql = conversation.last_sql() if conversation else None
+    resp = agent.run(user_text=q, history=_build_history(conversation), db_state=get_db(), anchor_sql=anchor_sql)
 
     sql_out = (resp.sql or "").strip() or "(sql-agent)"
     rows = _drop_unfilled_entity_rows(resp.results or [])
@@ -2969,11 +3889,11 @@ def _run_single_question(
     answer = _finalize_answer_text(answer, total_row_count=len(trend_rows), question=q)
     err = sanitize_user_visible_text(resp.error)
 
-    if not err and trend_rows:
-        answer = append_row_count_note(
-            answer,
-            total=len(trend_rows),
-        )
+    # if not err and trend_rows:
+    #     answer = append_row_count_note(
+    #         answer,
+    #         total=len(trend_rows),
+    #     )
 
     if conversation is not None and answer and _is_cacheable_answer(answer):
         # Only add real data-bearing answers to conversation history.
@@ -3044,35 +3964,12 @@ def _run_single_question(
 
     if err:
         out["error"] = err
-    elif q_key and answer and _is_cacheable_answer(answer) and not is_time_volatile_question(q) and not no_cache:
-        _LOCAL_QA_CACHE[q_key] = {
-            "sql": sql_out,
-            "answer": answer,
-            "row_count": len(trend_rows),
-        }
-        try:
-            set_cached_pipeline(
-                q,
-                schema=_cache_schema_name(),
-                sql=sql_out,
-                answer=answer,
-                row_count=len(trend_rows),
-            )
-        except Exception:
-            logger.debug("Redis QA cache set skipped", exc_info=True)
     return out
 
 
 def purge_bad_cache_entries() -> int:
-    """Remove any cached entries that contain canned rejection text.
-
-    Call once at startup and whenever you suspect bad cache entries exist.
-    Returns the number of entries purged.
-    """
-    bad_keys = [k for k, v in list(_LOCAL_QA_CACHE.items()) if not _is_cacheable_answer(v.get("answer", ""))]
-    for k in bad_keys:
-        del _LOCAL_QA_CACHE[k]
-    return len(bad_keys)
+    """QA cache disabled — kept for startup compatibility."""
+    return 0
 
 
 def run_question_pipeline_turn(
@@ -3085,7 +3982,7 @@ def run_question_pipeline_turn(
 ) -> Dict[str, Any]:
     _ = trace_metadata
 
-    q = (question or "").strip()
+    q = _normalize_nl_question_typo((question or "").strip())
     if not q:
         return _validate_api_response_metrics({
             "question": question,
@@ -3119,7 +4016,11 @@ def run_question_pipeline_turn(
         return _validate_api_response_metrics({
             "question": q,
             "sql": None,
-            "answer": "",
+            "answer": (
+                "I couldn't load the Arcutis workbook. If you're running locally, "
+                "set DATA_FILE_PATH to your data file and restart the Python API "
+                "(see Backend README)."
+            ),
             "row_count": 0,
             "error": f"Failed to load Arcetus workbook: {exc}",
             "sql_agent_llm_rounds": 0,

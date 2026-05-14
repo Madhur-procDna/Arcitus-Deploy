@@ -4,13 +4,13 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 The chat UI calls the Python QA API (`POST /query`):
 
-1. Start the API from **`Backend/src`** (see `Backend/README.md`). The port must match **`SDA_BACKEND_URL`** in **`.env.local`**:
+1. Start the API from **`Backend/src`** (see `Backend/README.md`). **`Backend/run_api.ps1`** uses **`8001`** (see `$API_PORT` in that file). **`SDA_BACKEND_URL`** in **`Frontendd/.env.local`** must point at that origin; when unset it defaults via **`Frontendd/src/config/sdaBackend.ts`** to **`http://127.0.0.1:8001`**.
 
-   `uvicorn api_server:app --reload --host 127.0.0.1 --port 8000`
+   Manual run (pick any port; must match **`SDA_BACKEND_URL`**):
 
-   (`Backend/run_api.ps1` uses **8001** — if you use that script, set **`SDA_BACKEND_URL=http://127.0.0.1:8001`**.)
+   `uvicorn api_server:app --reload --host 127.0.0.1 --port 8001`
 
-2. Copy **`.env.local.example`** → **`.env.local`**. In dev, chat uses **`/api/query`** (Next.js → Python). To call FastAPI directly from the browser instead, set **`NEXT_PUBLIC_SERVER_URL`** (CORS must allow `localhost:3000`).
+2. Copy **`.env.local.example`** → **`.env.local`**. Chat uses **`/api/query`** (Next proxies using **`SDA_BACKEND_URL`**). Optional browser-direct: set **`NEXT_PUBLIC_QUERY_DIRECT_BACKEND=1`** **and** **`NEXT_PUBLIC_SERVER_URL`** (usually the same as **`SDA_BACKEND_URL`**) — requires CORS on the API.
 
 3. Run `npm run dev` and open [http://localhost:3000](http://localhost:3000).
 
@@ -41,10 +41,14 @@ To learn more about Next.js, take a look at the following resources:
 - [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
 - [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+You can work entirely from this local project; use the [Next.js Documentation](https://nextjs.org/docs) for framework details.
 
-## Deploy on Vercel
+## Production build (local)
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```bash
+npm run build && npm start
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Serve on your own host or reverse proxy — no external deployment service is required.
+
+Check out the [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for hosting options if you need them.
